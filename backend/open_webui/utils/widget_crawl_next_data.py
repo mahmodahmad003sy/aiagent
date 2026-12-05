@@ -6,6 +6,7 @@ layout/configuration metadata must never be treated as page content.
 from __future__ import annotations
 
 import json
+import re
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlsplit
 from html import escape
@@ -66,6 +67,27 @@ def clean_html(value: str) -> str:
 TEXT_FIELDS = ('title', 'fullName', 'subTitle', 'position', 'description',
                'content', 'text', 'question', 'answer')
 CONTAINERS = ('item', 'items', 'pageItems', 'detail', 'subServices')
+# Next.js page template of a listing -> path prefix of its items' detail route.
+DETAIL_ROUTES = {'/projects': '/projects/', '/services/subservices': '/services/'}
+SLUG = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,200}')
+
+
+def detail_links(state: dict, url: str, data: dict) -> list[str]:
+    """Anchors for the detail pages listed on a projects or sub-services page, in the page's locale."""
+    locale, default = state.get('locale'), state.get('defaultLocale')
+    prefix = f'/{locale}' if isinstance(locale, str) and SLUG.fullmatch(locale) and locale != default else ''
+    template = state.get('page')
+    if not isinstance(template, str):
+        path = urlsplit(url).path.rstrip('/')
+        template = path[len(prefix):] if prefix and path.startswith(prefix + '/') else path
+    route = DETAIL_ROUTES.get(template)
+    items = data.get('pageItems')
+    items = items.get('items', []) if isinstance(items, dict) else items
+    if not route or not isinstance(items, list):
+        return []
+    return ['<a href="' + prefix + route + item['slug'] + '">' + escape(str(item.get('title') or item['slug'])) + '</a>'
+            for item in items[:1000]
+            if isinstance(item, dict) and isinstance(item.get('slug'), str) and SLUG.fullmatch(item['slug'])]
 
 
 def extract_metasolutions_page(html: str, url: str) -> dict | None:
@@ -140,6 +162,10 @@ def extract_metasolutions_page(html: str, url: str) -> dict | None:
             if isinstance(service, dict) and str(service.get('id', '')).isdigit():
                 fragments.append('<a href="/services/subservices?id=' + str(service['id']) + '">' +
                                  escape(str(service.get('title') or 'Service')) + '</a>')
+    # Project and sub-service cards navigate with router.push too. Their public records carry the
+    # slug that the detail route uses (/projects/[projectId], /services/[serviceId] in the build manifest).
+    for anchor in detail_links(state, url, data):
+        fragments.append(anchor)
     description = detail.get('description')
     if isinstance(description, str) and (text := clean_html(description)):
         blocks.insert(0, text)

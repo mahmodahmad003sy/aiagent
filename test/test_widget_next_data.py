@@ -69,6 +69,26 @@ class NextDataTests(unittest.TestCase):
             self.assertIn('Useful description', result.text)
             self.assertEqual([link.url for link in result.links], ['https://metasolutions.ae/contact'])
 
+    def test_project_and_service_detail_links(self):
+        def page(template, items, locale='en'):
+            state = {'page': template, 'locale': locale, 'defaultLocale': 'en',
+                     'props': {'pageProps': {'data': {'isSuccess': True, 'data': {'pageItems': {'items': items}}}}}}
+            return '<script id="__NEXT_DATA__" type="application/json">' + json.dumps(state) + '</script>'
+
+        items = [{'id': 117, 'title': 'DataLoom', 'slug': 'dataloom-117'},
+                 {'id': 9, 'title': 'Unsafe', 'slug': '../admin'}, {'id': 10, 'title': 'No slug'}]
+        cases = [('/projects', 'https://metasolutions.ae/projects', 'en',
+                  'https://metasolutions.ae/projects/dataloom-117'),
+                 ('/projects', 'https://metasolutions.ae/de/projects', 'de',
+                  'https://metasolutions.ae/de/projects/dataloom-117'),
+                 ('/services/subservices', 'https://metasolutions.ae/services/subservices?id=34', 'en',
+                  'https://metasolutions.ae/services/dataloom-117')]
+        for template, url, locale, expected in cases:
+            links = [link.url for link in self.parse(page(template, items, locale), url).links]
+            self.assertEqual(links, [expected])
+        # A slug on another listing (e.g. /services) is not a detail route there.
+        self.assertEqual(self.parse(page('/team', items), 'https://metasolutions.ae/team').links, [])
+
     def test_article_id_mismatch(self):
         self.assertIsNone(extract_metasolutions_page(payload({'item': {'id': 2, 'title': 'Wrong'}}), self.url + '?id=1'))
 
