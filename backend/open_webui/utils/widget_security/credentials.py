@@ -4,6 +4,7 @@ import re
 
 from open_webui.utils.widget_security.identity import PRIVATE_SIGN_IN_REQUIRED
 
+_MAX_SCAN_CHARS = 65_536
 _CREDENTIAL = r'(?:password|passwd|passcode|otp(?:[ _-]?code)?|(?:one[ -]time|verification|2fa|mfa) (?:code|password)|api[ _-]?key|access[ _-]?token|pin)'
 _LABELED_SECRET = re.compile(rf'\b{_CREDENTIAL}\s*["\']?\s*(?::|=|\bis\b)\s*["\']?\S', re.I)
 _TOKEN = re.compile(r'\b(?:sk-[A-Za-z0-9_-]{16,}|(?:ghp_|github_pat_)[A-Za-z0-9_]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b')
@@ -21,6 +22,8 @@ def contains_likely_secret(text: str, *, private_tools: bool = False) -> bool:
 
 
 def requests_chat_credentials(text: str) -> bool:
+    if len(text) > _MAX_SCAN_CHARS:
+        return True
     for match in _SOLICITATION.finditer(text):
         # Privacy guidance may contain the same verb and credential noun.
         prefix = text[max(0, match.start() - 24):match.start()].lower()

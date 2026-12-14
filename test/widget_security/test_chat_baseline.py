@@ -54,11 +54,12 @@ async def run_fixture():
     from open_webui.internal.db import Base, engine, async_engine
     from open_webui.models.auths import Auths
     from open_webui.models.chat_widgets import ChatWidgetForm, ChatWidgetUpdateForm
-    from open_webui.routers import widget_crawl, widgets
+    from open_webui.routers import ollama, openai, widget_crawl, widgets
     from open_webui.socket import main as sockets
     from open_webui.utils import chat, middleware
     from open_webui.utils.auth import get_password_hash
     from open_webui.utils.mcp import widget_apps
+    from open_webui.utils.widget_security import budgets
 
     check = unittest.TestCase()
     model = {'id': MODEL, 'name': MODEL, 'owned_by': 'openai'}
@@ -117,6 +118,8 @@ async def run_fixture():
                                           'parameters': {'type': 'object', 'properties': {}}}}}
 
     async def provider(request, form_data, user, **kwargs):
+        body = {key: copy.deepcopy(form_data[key]) for key in ('model', 'messages', 'tools') if key in form_data}
+        ticket = await budgets.reserve_chat(body, 'openai')
         messages = copy.deepcopy(form_data['messages'])
         model_calls.append((user.id, messages))
         content = json.dumps(messages)
@@ -132,9 +135,12 @@ async def run_fixture():
 
         async def chunks():
             yield 'data: ' + json.dumps({'choices': [{'index': 0, 'delta': delta}]}) + '\n\n'
+            yield 'data: {"choices":[],"usage":{"total_tokens":120}}\n\n'
             yield 'data: [DONE]\n\n'
 
-        return StreamingResponse(chunks(), media_type='text/event-stream')
+        source = chunks()
+        return StreamingResponse(budgets.meter_stream(source, ticket) if ticket else source,
+                                 media_type='text/event-stream')
 
     async def sse(response):
         return [json.loads(chunk[6:]) if chunk != 'data: [DONE]\n\n' else '[DONE]'
@@ -191,6 +197,14 @@ async def run_fixture():
         check.assertEqual(len(searches), 1)
         check.assertEqual(searches[0][0], first.id)
         check.assertEqual((discoveries, tool_calls), ([], []))
+        large_source = AsyncMock(return_value=[{'source': {'name': 'Fixture guide', 'url': SOURCE_URL},
+                                                'document': ['x' * 8_100], 'metadata': [{}]}])
+        calls_before = len(model_calls)
+        with patch.object(middleware, 'get_sources_from_items', large_source):
+            oversized = await post(knowledge, 'small question', 'visitor-oversized')
+        check.assertTrue(oversized.error)
+        check.assertEqual(oversized.content, budgets.LIMIT_MESSAGE)
+        check.assertEqual(len(model_calls), calls_before)
         connect_mcp.assert_not_awaited()
         first_app_call = len(model_calls)
         events = await sse(await post(app_widget, 'fixture-app-question', 'visitor-c', stream=True))
@@ -289,9 +303,63 @@ async def run_fixture():
         account = await Auths.insert_new_auth('ordinary-fixture@example.invalid', await get_password_hash(password),
                                              'Ordinary Fixture', role='user')
         async with AsyncClient(transport=ASGITransport(app=main.app), base_url='http://test.invalid') as http:
+            async def oversized_body():
+                yield b'{"message":"'
+                yield b'x' * 33_000
+                yield b'y' * 33_000 + b'"}'
+
+            rejected = await http.post('/api/v1/widgets/public/chat', content=oversized_body(),
+                                       headers={'Content-Type': 'application/json'})
+            check.assertEqual(rejected.status_code, 413)
+
+            quota_widget = await widget(first, 'quota fixture')
+            with (patch.dict(os.environ, {'WIDGET_BUDGET_WIDGET_TURNS_PER_MINUTE': '1'}),
+                  patch.object(budgets.ledger, 'clock', return_value=1_800_000_001)):
+                opened = await post(quota_widget, 'First question', 'visitor-quota')
+                with check.assertRaises(budgets.BudgetExceeded):
+                    await post(quota_widget, 'Second question', 'visitor-quota')
+                closed = await http.post('/api/v1/widgets/public/session/end', params={'token': quota_widget.token}, json={
+                    'widget_id': quota_widget.id, 'session_id': opened.session_id, 'visitor_id': 'visitor-quota',
+                    'session_capability': opened.session_capability, 'reason': 'new_chat',
+                })
+                check.assertEqual(closed.status_code, 204)
+                check.assertFalse((await resume(quota_widget, opened.session_id, 'visitor-quota',
+                                                opened.session_capability)).active)
+
             signed_in = await http.post('/api/v1/auths/signin', json={'email': account.email, 'password': password})
             check.assertEqual(signed_in.status_code, 200, signed_in.text if signed_in.status_code != 200 else '')
             check.assertEqual(signed_in.json()['id'], account.id)
+
+        # Exercise the real provider adapters with offline responses at the wire boundary.
+        from types import SimpleNamespace
+
+        scope = budgets.scope_for(first.id, plain.id, 'wire-visitor', '127.0.0.1', 'wire-session', uuid4().hex)
+        await budgets.ledger.admit(scope)
+        token = budgets.active_scope.set(scope)
+        try:
+            fixture_response = SimpleNamespace(headers={}, status=200, closed=True,
+                                               json=AsyncMock(return_value={'usage': {'total_tokens': 55}}))
+            transport = AsyncMock(return_value=fixture_response)
+            send_ollama = AsyncMock(return_value={})
+            main.app.state.OPENAI_MODELS = {MODEL: {'urlIdx': 0}}
+            basic = {'model': MODEL, 'messages': [{'role': 'user', 'content': 'Fixture question'}]}
+            with (patch.object(openai, 'get_openai_connection',
+                               AsyncMock(return_value=('http://provider.invalid/v1', '', {}))),
+                  patch.object(openai, 'get_headers_and_cookies', AsyncMock(return_value=({}, {}))),
+                  patch.object(openai, 'get_session', AsyncMock(return_value=SimpleNamespace(request=transport))),
+                  patch.object(ollama, 'get_ollama_url', AsyncMock(return_value=('http://provider.invalid', 0))),
+                  patch.object(ollama, 'send_request', send_ollama)):
+                await openai.generate_chat_completion(request(), {**basic, 'max_tokens': 5_000}, first)
+                check.assertEqual(json.loads(transport.await_args.kwargs['data'])['max_tokens'], 1_000)
+                oversized = {**basic, 'messages': [{'role': 'user', 'content': 'x' * 8_100}]}
+                with check.assertRaises(budgets.BudgetExceeded):
+                    await openai.generate_chat_completion(request(), oversized, first)
+                transport.assert_awaited_once()
+                await ollama.generate_chat_completion(request(), {**basic, 'options': {'num_predict': -1}}, user=first)
+                check.assertEqual(json.loads(send_ollama.await_args.kwargs['payload'])['options']['num_predict'], 1_000)
+        finally:
+            budgets.active_scope.reset(token)
+            await budgets.ledger.release(scope)
     await async_engine.dispose()
 
 

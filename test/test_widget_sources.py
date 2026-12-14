@@ -4,10 +4,11 @@ import asyncio
 import io
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path, PurePath
 from types import SimpleNamespace
 from typing import Literal, Optional
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlparse, urlsplit
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
@@ -109,7 +110,8 @@ class SourcesTests(unittest.IsolatedAsyncioTestCase):
         tree.body.insert(0, ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0))
         exec(compile(ast.fix_missing_locations(tree), 'upload', 'exec'), self.ns)
         upload = UploadFile(filename='notes.txt', file=io.BytesIO(b'Knowledge text'))
-        result = await self.ns['upload_widget_knowledge'](None, 'widget', upload, user=None, db=None)
+        with patch('open_webui.utils.widget_security.budgets.job_budget', return_value=nullcontext()):
+            result = await self.ns['upload_widget_knowledge'](None, 'widget', upload, user=None, db=None)
         self.assertEqual(result['id'], 'file-id')
         self.assertEqual(ingest.call_args.args[4].kind, 'upload')
         self.assertEqual(ingest.call_args.args[-1], b'Knowledge text')

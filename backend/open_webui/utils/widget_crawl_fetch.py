@@ -124,6 +124,8 @@ class CrawlFetcher:
         max_bytes: int = MAX_PAGE_BYTES,
         read_body: bool = True,
     ) -> FetchResult:
+        from open_webui.utils.widget_security.budgets import job_work_used
+
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             try:
@@ -133,6 +135,7 @@ class CrawlFetcher:
 
             try:
                 await self._pace()
+                job_work_used('fetch', 1)
                 async with self.session.request(
                     method,
                     current,
@@ -198,6 +201,7 @@ class CrawlFetcher:
                     chunks = []
                     total = 0
                     async for chunk in response.content.iter_chunked(64 * 1024):
+                        job_work_used('bytes', len(chunk))
                         total += len(chunk)
                         if total > max_bytes:
                             return FetchResult(

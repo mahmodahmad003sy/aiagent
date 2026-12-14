@@ -616,6 +616,9 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
     """
     Build <source> tag context string from citation sources.
     """
+    from open_webui.utils.widget_security.budgets import BudgetExceeded, active_scope
+
+    widget_request = active_scope.get() is not None
     context_string = ''
     if source_ids is None:
         source_ids = {}
@@ -627,7 +630,9 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
             src_name = source.get('source', {}).get('name')
             src_type = source.get('source', {}).get('type')
             src_rid = source.get('source', {}).get('id') if src_type != 'text' else None
-            body = doc if include_content else ''
+            body = str(doc) if include_content else ''
+            if widget_request and len(body) + len(context_string) > 3_000:
+                raise BudgetExceeded()
             extra_attrs = ''
             for key, value in filter_source_metadata(meta).items():
                 if key in ('id', 'name', 'resource-type', 'resource-id'):
@@ -641,6 +646,8 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
                 + extra_attrs
                 + f'>{body}</source>\n'
             )
+            if widget_request and len(context_string) > 3_000:
+                raise BudgetExceeded()
     return context_string
 
 
@@ -668,6 +675,9 @@ async def apply_source_context_to_messages(
     if not context:
         return messages
 
+    from open_webui.utils.widget_security.budgets import check_external_context
+
+    check_external_context(request, context)
     if RAG_SYSTEM_CONTEXT:
         return add_or_update_system_message(
             await rag_template(await Config.get('rag.template'), context, user_message),
@@ -1120,6 +1130,10 @@ async def chat_completion_tools_handler(
                     tool_function_params = {k: v for k, v in tool_function_params.items() if k in allowed_params}
 
                     authorize_tool(request, tool, tool_function_name)
+                    if tool_type != 'mcp':
+                        from open_webui.utils.widget_security.budgets import tool_attempt
+
+                        await tool_attempt(completion_context(request))
                     if tool.get('direct', False):
                         tool_result = await event_caller(
                             {
@@ -3127,6 +3141,10 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, *, req
         widget_context = completion_context(request) if request is not None else None
         if request is not None:
             authorize_tool(request, tool, name)
+        if tool_type != 'mcp' and widget_context is not None:
+            from open_webui.utils.widget_security.budgets import tool_attempt
+
+            await tool_attempt(widget_context)
 
         if direct_tool:
             if not event_caller:
@@ -4869,7 +4887,7 @@ async def streaming_chat_response_handler(response, ctx):
                                     # calls. The outer middleware manages the
                                     # actual completion signal.
                                     if response_metadata:
-                                        if ENABLE_RESPONSES_API_STATEFUL:
+                                        if ENABLE_RESPONSES_API_STATEFUL and completion_context(request) is None:
                                             response_id = response_metadata.pop('response_id', None)
                                             if response_id:
                                                 last_response_id = response_id
@@ -5890,6 +5908,9 @@ async def streaming_chat_response_handler(response, ctx):
                             )
                             source_context = source_context.strip()
                             if source_context:
+                                from open_webui.utils.widget_security.budgets import check_external_context
+
+                                check_external_context(request, source_context)
                                 rag_content = await rag_template(
                                     await Config.get('rag.template'),
                                     source_context,
@@ -5919,7 +5940,7 @@ async def streaming_chat_response_handler(response, ctx):
                             'metadata': metadata,
                         }
 
-                        if ENABLE_RESPONSES_API_STATEFUL and last_response_id:
+                        if ENABLE_RESPONSES_API_STATEFUL and last_response_id and completion_context(request) is None:
                             system_message = get_system_message(form_data['messages'])
                             new_form_data['messages'] = (
                                 [system_message] if system_message else []

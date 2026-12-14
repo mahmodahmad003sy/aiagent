@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from contextlib import nullcontext
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -12,6 +13,7 @@ from fastapi import APIRouter, FastAPI, HTTPException, Request, status
 from pydantic import ValidationError, field_validator
 
 from test_apps_baseline import definitions, private_module
+from open_webui.utils.widget_security import budgets
 from open_webui.utils.widget_security.audit import WidgetAccessLogFilter, WidgetLogFilter, log
 from open_webui.utils.widget_security.context import Actor, build_context, widget_trace
 from open_webui.utils.widget_security.http import WidgetRoute, authorize, authorize_completion, authorize_tool, bind_context
@@ -31,7 +33,11 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         self.tool = AsyncMock(return_value={'result': 'fixture-read'})
         self.hide = AsyncMock()
         self.bridges = private_module('widget_bridges')
-        self.bridges._apps['fixture-app'] = dict(session_id=self.session.id, tool_id='fixture-tool', expires=float('inf'), requests=set())
+        self.bridges._apps['fixture-app'] = dict(session_id=self.session.id, tool_id='fixture-tool', expires=float('inf'),
+                                                 requests=set(), turn_id='fixture-turn')
+        attempts = patch('open_webui.utils.widget_security.budgets.ledger.attempt', new_callable=AsyncMock)
+        attempts.start()
+        self.addCleanup(attempts.stop)
         self.request_number = 0
         signer = patch('open_webui.utils.widget_security.identity._key', return_value=b'fixture-stage-three-key-material')
         signer.start()
@@ -42,7 +48,7 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
             'PublicWidgetSessionEndForm', 'create_public_widget_chat_message', 'end_public_widget_session',
             '_await_app_request',
         }, router=self.router, get_async_session=lambda: None, status=status, field_validator=field_validator,
-            Attributes=Attributes,
+            Attributes=Attributes, budgets=budgets,
             PUBLIC_WIDGET_CHAT_MESSAGE_LIMIT=PLATFORM_MESSAGE_LIMIT, PUBLIC_WIDGET_REQUEST_BODY_LIMIT=65536,
             _ensure_public_request_size=lambda *args: None, _get_public_widget=self.resolve_widget,
             _get_public_widget_for_session_end=self.resolve_widget, _set_public_cors_headers=lambda *args: None,
@@ -89,7 +95,7 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
                               get_updated_tool_function=AsyncMock(return_value=model_tool))['execute_tool_call']
         for allowed in (['execute'], []):
             self.widget.security_policy = {'allowed_operations': allowed}
-            bind_context(request, self.widget, Actor.VISITOR, session=self.session)
+            bind_context(request, self.widget, Actor.VISITOR, session=self.session, turn_id='fixture-turn')
             with self.assertLogs(log, level='INFO') as captured:
                 await execute({}, {'tools': {'fixture_read': tool}}, None, {
                     'function': {'name': 'fixture_read', 'arguments': '{}'},
@@ -216,7 +222,8 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
                           ChatWidgetCrawlRuns=SimpleNamespace(get_run_by_id_and_widget_id=AsyncMock(return_value=job),
                                                             finish_run=finish))['_run_authorized_job']
         cancel_event = asyncio.Event()
-        await run(self.widget.id, job.id, self.owner.id, 'fixture-trace', runner, cancel_event)
+        with patch('open_webui.utils.widget_security.budgets.job_budget', return_value=nullcontext()):
+            await run(self.widget.id, job.id, self.owner.id, 'fixture-trace', runner, cancel_event)
         self.widget.security_policy = {'allowed_operations': []}
         await run(self.widget.id, job.id, self.owner.id, 'fixture-trace', runner, cancel_event)
         runner.assert_awaited_once_with(cancel_event)

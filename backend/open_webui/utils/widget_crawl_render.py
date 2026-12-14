@@ -175,6 +175,9 @@ class CrawlRenderer:
         return False
 
     async def render(self, url: str) -> RenderResult:
+        from open_webui.utils.widget_security.budgets import job_attempt
+
+        await job_attempt('render')
         if not await self._start():
             return RenderResult(url=url, status='unavailable', error=self.error)
 
@@ -257,6 +260,8 @@ class CrawlRenderer:
             pass
 
     async def _intercept(self, route, downloaded: list[int], discovered_links: dict | None = None) -> None:
+        from open_webui.utils.widget_security.budgets import job_work_used
+
         request = route.request
         if request.resource_type in BLOCKED_RESOURCE_TYPES or not request.url.startswith(('http://', 'https://')):
             await route.abort()
@@ -280,6 +285,7 @@ class CrawlRenderer:
                 stage = 'URL validation'
                 await asyncio.to_thread(validate_url, current)
                 stage = 'resource download'
+                job_work_used('fetch', 1)
                 async with self._session.request(
                     request.method,
                     current,
@@ -298,6 +304,7 @@ class CrawlRenderer:
 
                     body = bytearray()
                     async for chunk in response.content.iter_chunked(64 * 1024):
+                        job_work_used('bytes', len(chunk))
                         body.extend(chunk)
                         if len(body) > MAX_RESOURCE_BYTES:
                             raise ValueError('Resource too large')

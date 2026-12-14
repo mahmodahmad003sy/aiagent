@@ -382,7 +382,11 @@ class Loader:
                 self.config['rag.external_document_loader_headers'], self.user
             )
 
-        return await asyncio.to_thread(self.load, filename, file_content_type, file_path)
+        from open_webui.utils.widget_security.budgets import job_attempt, job_thread
+
+        if self.engine:
+            await job_attempt('extraction')
+        return await job_thread(self.load, filename, file_content_type, file_path, timeout=90)
 
     def _is_text_file(self, file_ext: str, file_content_type: str) -> bool:
         return file_ext in known_source_ext or (

@@ -26,7 +26,8 @@ from starlette.responses import HTMLResponse, Response
 BACKEND = Path(__file__).resolve().parents[2] / 'backend/open_webui'
 sys.path.insert(0, str(BACKEND.parent))
 
-from open_webui.utils.widget_security.context import Actor
+from open_webui.utils.widget_security.budgets import BudgetExceeded
+from open_webui.utils.widget_security.context import Actor, build_context
 from open_webui.utils.widget_security.credentials import contains_likely_secret, is_credential_tool, requests_chat_credentials
 from open_webui.utils.widget_security.http import WidgetRoute, authorize, bind_context, record_effect
 from open_webui.utils.widget_security.identity import PRIVATE_SIGN_IN_REQUIRED, scoped_visitor_id, widget_connector_headers
@@ -97,7 +98,10 @@ class AppEffects(unittest.IsolatedAsyncioTestCase):
         self.widget = SimpleNamespace(id='widget-a', user_id='owner-a', model_id='model-a', knowledge_id=None,
                                       mcp_apps_enabled=True, mcp_app_tool_ids=['bridge-a'], security_policy=None,
                                       security_policy_revision=0)
-        self.turn = SimpleNamespace(allow_apps=True, queue=asyncio.Queue())
+        self.turn = SimpleNamespace(allow_apps=True, queue=asyncio.Queue(), message_id='fixture-turn')
+        attempts = patch('open_webui.utils.widget_security.budgets.ledger.attempt', new_callable=AsyncMock)
+        self.budget_attempt = attempts.start()
+        self.addCleanup(attempts.stop)
         router = APIRouter(route_class=WidgetRoute)
         signer = patch('open_webui.utils.widget_security.identity._key', return_value=b'fixture-stage-three-key-material')
         signer.start()
@@ -159,6 +163,39 @@ class AppEffects(unittest.IsolatedAsyncioTestCase):
             ('discover', None), ('fixture_lookup', {'item': 'fixture-item'}), ('resource', APP_URI),
             ('fixture_login', {'code': 'fixture-only'}), ('fixture_lookup', {'item': 'fixture-item'})])
         self.assertEqual(self.apps._apps, {})
+
+    async def test_private_login_keeps_the_same_tool_allowance(self):
+        cls = definitions('utils/mcp/client.py', {'MCPClient'}, AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER=None,
+                          JSONCodec=json)['MCPClient']
+        client = cls()
+        server = FixtureToolServer()
+        client.session, client.widget_turn, client.widget_session_id = server, self.turn, self.session.id
+        client.widget_context = build_context(self.widget, Actor.VISITOR, session=self.session,
+                                              turn_id=self.turn.message_id)
+        used = 3
+
+        async def reserve(scope, kind):
+            nonlocal used
+            self.assertEqual((scope.turn, kind), (self.turn.message_id, 'tool'))
+            if used == 5:
+                raise BudgetExceeded()
+            used += 1
+
+        self.budget_attempt.side_effect = reserve
+        await client.list_tool_specs()
+        with patch.dict(sys.modules, self.modules):
+            async with asyncio.timeout(10):
+                task = asyncio.create_task(client.call_tool('fixture_lookup', {'item': 'fixture-item'}))
+                try:
+                    app = (await self.turn.queue.get())['widget_app']
+                    reply = await self.submit('app/call', app['id'], 'fixture_login', {'code': 'fixture-only'})
+                    self.assertTrue(reply.json()['structuredContent']['authenticated'])
+                    with self.assertRaises(BudgetExceeded):
+                        await task
+                finally:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+        self.assertEqual([name for name, _ in server.calls], ['discover', 'fixture_lookup', 'resource', 'fixture_login'])
 
     async def test_workspace_bridge_dispatches_with_session_chat_scope(self):
         calls = []

@@ -106,7 +106,17 @@ async def authenticate(client, turn, session_id, resource_uri):
                         return False
                     if pending.closed or future.cancelled():
                         return False
+                    from open_webui.utils.widget_security.budgets import BudgetExceeded, LIMIT_MESSAGE, tool_attempt
+
                     pending.running = future
+                    try:
+                        await tool_attempt(client.widget_context)
+                    except BudgetExceeded:
+                        if not future.done():
+                            future.set_result({'content': [{'type': 'text', 'text': LIMIT_MESSAGE}], 'isError': True})
+                        return False
+                    if pending.closed or future.cancelled() or not await client.widget_access_active():
+                        return False
                     response = await client.session.call_tool(name, arguments)
                     data = response.model_dump(mode='json')
                     authenticated = not data.get('isError') and (data.get('structuredContent') or {}).get('authenticated') is True

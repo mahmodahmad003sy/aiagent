@@ -79,16 +79,23 @@ async def upload_widget_knowledge(request: Request, widget_id: str, file: Upload
     owner = await Users.get_user_by_id(widget.user_id, db=db)
     if not owner:
         raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
-    async with job_start_lock:
-        if await ChatWidgetCrawlRuns.get_active_run(widget.id, db=db):
-            raise HTTPException(409, detail=JOB_ALREADY_RUNNING)
-        # Re-read under the creation lock; another upload may have created the knowledge base.
-        current = await ChatWidgets.get_widget_by_id(widget.id)
-        knowledge_id = await ensure_widget_knowledge(current, owner)
-    file_id, outcome, error = await add_document_to_knowledge(
-        request, owner, knowledge_id, widget.id,
-        SimpleNamespace(url='', kind='upload'), name, FILE_TYPE_TO_CONTENT_TYPE[extension], data,
-    )
+    from open_webui.utils.widget_security.budgets import job_budget, job_work_used
+
+    try:
+        async with job_budget(widget.user_id, widget.id, 'upload'):
+            job_work_used('bytes', len(data))
+            async with job_start_lock:
+                if await ChatWidgetCrawlRuns.get_active_run(widget.id, db=db):
+                    raise HTTPException(409, detail=JOB_ALREADY_RUNNING)
+                # Another upload may have created the knowledge base.
+                current = await ChatWidgets.get_widget_by_id(widget.id)
+                knowledge_id = await ensure_widget_knowledge(current, owner)
+            file_id, outcome, error = await add_document_to_knowledge(
+                request, owner, knowledge_id, widget.id,
+                SimpleNamespace(url='', kind='upload'), name, FILE_TYPE_TO_CONTENT_TYPE[extension], data,
+            )
+    except TimeoutError:
+        raise HTTPException(429, 'Widget indexing reached its time limit') from None
     if outcome != 'embedded':
         raise HTTPException(400, detail=error or 'The file could not be processed')
     # Local uploads are deliberately outside the crawl-sync manifest, so re-crawls preserve them.
@@ -193,7 +200,14 @@ async def _run_authorized_job(widget_id, run_id, user_id, trace_id, runner, canc
         finish = ChatWidgetCrawlRuns.finish_extend if extend else ChatWidgetCrawlRuns.finish_run
         await finish(run.id, 'failed', {}, error='Widget policy denied the operation')
         return
-    await runner(cancel_event)
+    from open_webui.utils.widget_security.budgets import job_budget
+
+    try:
+        async with job_budget(widget.user_id, widget_id, run_id):
+            await runner(cancel_event)
+    except (TimeoutError, HTTPException):
+        finish = ChatWidgetCrawlRuns.finish_extend if extend else ChatWidgetCrawlRuns.finish_run
+        await finish(run.id, 'failed', {}, error='Widget job reached its work limit or budget storage was unavailable')
 
 
 def _is_active(run: ChatWidgetCrawlRunModel) -> bool:

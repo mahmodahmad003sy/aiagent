@@ -127,7 +127,8 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
                   _await_app_request=await_app_request,
                   _ensure_app_bridge_access=authorize_bridge)
         exec(compile(tree, '<widget endpoint>', 'exec'), ns)
-        bridges._apps['capability'] = dict(session_id='session', tool_id='bridge', expires=float('inf'), requests=set())
+        bridges._apps['capability'] = dict(session_id='session', tool_id='bridge', expires=float('inf'),
+                                          requests=set(), turn_id='fixture-turn')
         body = dict(widget_id='widget', session_id='session', visitor_id='visitor',
                     app_id='capability', name='tools/call', arguments={'name': 'refresh'}, request_id='fixture-action')
         request = SimpleNamespace(body=AsyncMock(side_effect=lambda: json.dumps(body).encode()), state=SimpleNamespace(),
@@ -137,8 +138,11 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
                  'open_webui.models.tools': SimpleNamespace(Tools=SimpleNamespace(get_tool_valves_by_id=AsyncMock(return_value={}))) }
         async def call():
             return await ns['widget_bridge_call'](request, Response(), token=None, db=None)
-        with patch.dict(sys.modules, mocks), patch('open_webui.utils.widget_security.identity._key', return_value=b'fixture-key'):
+        with (patch.dict(sys.modules, mocks),
+              patch('open_webui.utils.widget_security.identity._key', return_value=b'fixture-key'),
+              patch('open_webui.utils.widget_security.budgets.ledger.attempt', new_callable=AsyncMock) as attempt):
             self.assertEqual(await call(), {'result': {}})
+            self.assertEqual(attempt.await_args.args[0].turn, 'fixture-turn')
             authorize_bridge.assert_awaited_once()
             for key, value, code in [('visitor_id', 'intruder', 403), ('app_id', 'unknown', 409), ('name', 'admin/delete', 400)]:
                 previous = body[key]

@@ -126,6 +126,9 @@ async def add_document_to_knowledge(
     """Upload, extract, embed and link one document. Returns (file_id, outcome, error)."""
     from open_webui.routers.files import upload_file_handler
 
+    from open_webui.utils.widget_security.budgets import job_work_used
+
+    job_work_used('parser', len(data))
     upload = UploadFile(
         file=io.BytesIO(data),
         filename=filename,

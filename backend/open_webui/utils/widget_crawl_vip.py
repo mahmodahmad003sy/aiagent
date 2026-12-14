@@ -55,6 +55,8 @@ def decode_page(url, data, max_bytes):
 
 
 async def fetch_vip(url, selector, max_bytes, check_cancel):
+    from open_webui.utils.widget_security.budgets import job_attempt, job_thread, job_work_used
+
     await asyncio.to_thread(validate_url, url)
     token = api_key()
     if not token:
@@ -66,6 +68,7 @@ async def fetch_vip(url, selector, max_bytes, check_cancel):
     async def read(response):
         raw = bytearray()
         async for chunk in response.content.iter_chunked(65536):
+            job_work_used('bytes', len(chunk))
             raw.extend(chunk)
             if len(raw) > max_bytes * 8:
                 raise ValueError('Response too large')
@@ -74,6 +77,8 @@ async def fetch_vip(url, selector, max_bytes, check_cancel):
         session_timeout = max(VIP_SYNC_TIMEOUT_SECONDS + 5, VIP_POLL_DEADLINE_SECONDS + VIP_SYNC_TIMEOUT_SECONDS)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=session_timeout), trust_env=False) as session:
             check_cancel()
+            await job_attempt('render')
+            job_work_used('fetch', 1)
             async with session.post(
                 BASE_URL + '/tasks/sync',
                 json=payload,
@@ -94,6 +99,7 @@ async def fetch_vip(url, selector, max_bytes, check_cancel):
                 deadline = asyncio.get_running_loop().time() + VIP_POLL_DEADLINE_SECONDS
                 while asyncio.get_running_loop().time() < deadline:
                     check_cancel()
+                    job_work_used('fetch', 1)
                     async with session.get(BASE_URL + '/tasks/result/' + quote(task_id, safe=''),
                                            timeout=aiohttp.ClientTimeout(total=45), allow_redirects=False) as response:
                         if response.status == 200:
@@ -104,6 +110,7 @@ async def fetch_vip(url, selector, max_bytes, check_cancel):
                     await asyncio.sleep(VIP_POLL_INTERVAL_SECONDS)
                 else:
                     return FetchResult(url, 'timeout', error='VIP task remains pending. No duplicate task was submitted; check provider history before re-crawling.')
-            return decode_page(url, data, max_bytes)
+            job_work_used('parser', len(str(data.get('body') or '')))
+            return await job_thread(decode_page, url, data, max_bytes, timeout=15)
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         return FetchResult(url, 'connection_error', error='VIP request failed or timed out. No automatic resubmission; check provider history before re-crawling.')

@@ -303,6 +303,8 @@ class WidgetCrawler:
             await self.save_progress()
 
     async def discover_sitemap_urls(self) -> list[tuple[str, str]]:
+        from open_webui.utils.widget_security.budgets import parse_in_job
+
         parts = urlsplit(self.start_url)
         origin = f'{parts.scheme}://{parts.netloc}'
         queue = [f'{origin}/sitemap.xml']
@@ -327,7 +329,7 @@ class WidgetCrawler:
             if result.status != 'ok':
                 continue
 
-            soup = await asyncio.to_thread(BeautifulSoup, result.body, 'xml')
+            soup = await parse_in_job(BeautifulSoup, result.body, 'xml')
             for sitemap_tag in soup.find_all('sitemap'):
                 loc = sitemap_tag.find('loc')
                 normalized = normalize_url(loc.get_text(strip=True)) if loc else None
@@ -447,6 +449,8 @@ class WidgetCrawler:
         )
 
     async def crawl_page(self, entry: tuple[str, Optional[str], Optional[str]], depth: int) -> tuple[list, bool]:
+        from open_webui.utils.widget_security.budgets import parse_in_job
+
         """Crawl one page. Returns (next page entries, whether an HTTP request was made)."""
         url, found_on, found_on_title = entry
         self.check_cancel()
@@ -508,7 +512,7 @@ class WidgetCrawler:
             return [], True
 
         html = decode_html(result.body, result.content_type)
-        page = await asyncio.to_thread(parse_html_page, html, final_url)
+        page = await parse_in_job(parse_html_page, html, final_url)
         if not already_rendered and self.settings.crawl_provider != 'vip':
             page = await self.render_if_needed(html, page, final_url)
 
@@ -574,6 +578,8 @@ class WidgetCrawler:
                            body=body, content_length=len(body), error=rendered.error), True
 
     async def render_if_needed(self, html: str, page: ParsedPage, url: str) -> ParsedPage:
+        from open_webui.utils.widget_security.budgets import parse_in_job
+
         """Load client-rendered pages (React, Vite, Vue...) in a browser; keep the plain HTML result otherwise."""
         if not needs_rendering(self.settings.render_js, html, page.text):
             return page
@@ -593,7 +599,7 @@ class WidgetCrawler:
             # The shell's canonical is the same for every route (see below), so it is not this page's.
             return ParsedPage(title=page.title, canonical=None, links=page.links, text=page.text)
 
-        rendered_page = await asyncio.to_thread(parse_html_page, rendered.html, url)
+        rendered_page = await parse_in_job(parse_html_page, rendered.html, url)
         if not rendered_page.text.strip() and rendered.error:
             self.renderer.error = rendered.error
         log.debug(

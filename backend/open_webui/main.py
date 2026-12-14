@@ -356,8 +356,20 @@ class WidgetPublicCORSMiddleware:
 
         headers = {key.lower(): value for key, value in scope.get('headers', [])}
         origin = headers.get(b'origin')
+        size = 0
+
+        async def receive_with_limit():
+            nonlocal size
+            message = await receive()
+            if message['type'] == 'http.request':
+                size += len(message.get('body', b''))
+                if size > widgets.PUBLIC_WIDGET_REQUEST_BODY_LIMIT:
+                    raise HTTPException(413, 'Request too large')
+            return message
+
+        body_receiver = receive_with_limit if scope.get('method') == 'POST' else receive
         if not origin:
-            await self.app(scope, receive, send)
+            await self.app(scope, body_receiver, send)
             return
 
         cors_headers = [
@@ -381,7 +393,7 @@ class WidgetPublicCORSMiddleware:
                 ]
             await send(message)
 
-        await self.app(scope, receive, send_with_cors)
+        await self.app(scope, body_receiver, send_with_cors)
 
 
 if LOG_FORMAT != 'json':
@@ -464,6 +476,9 @@ async def lifespan(app: FastAPI):
     app.state.periodic_socket_authentication = asyncio.create_task(periodic_socket_authentication())
     app.state.periodic_usage_pool_cleanup = asyncio.create_task(periodic_usage_pool_cleanup())
     app.state.periodic_session_pool_cleanup = asyncio.create_task(periodic_session_pool_cleanup())
+    from open_webui.utils.widget_security.budgets import purge_idle_ledgers
+
+    app.state.widget_budget_cleanup = asyncio.create_task(purge_idle_ledgers())
 
     from open_webui.utils.automations import scheduler_worker_loop
 
@@ -560,6 +575,7 @@ async def lifespan(app: FastAPI):
     app.state.periodic_socket_authentication.cancel()
     app.state.periodic_usage_pool_cleanup.cancel()
     app.state.periodic_session_pool_cleanup.cancel()
+    app.state.widget_budget_cleanup.cancel()
     app.state.scheduler_worker_loop.cancel()
 
     await publish_event(app, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')

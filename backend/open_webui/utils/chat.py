@@ -196,10 +196,14 @@ async def generate_chat_completion(
     authorize_completion(request, user, model_id)
     widget_context = completion_context(request)
     if widget_context is not None:
+        from open_webui.utils.widget_security.budgets import BudgetExceeded
         from open_webui.utils.widget_sessions import current_widget_session
 
         if not await current_widget_session(widget_context):
             raise HTTPException(403, 'This conversation has ended')
+        if model.get('pipe') or (getattr(request.state, 'direct', False)
+                                  and model_id == getattr(request.state, 'model', {}).get('id')):
+            raise BudgetExceeded()
     if getattr(request.state, 'direct', False) and model_id == getattr(request.state, 'model', {}).get('id'):
         return await generate_direct_chat_completion(request, form_data, user=user, models=models)
     else:

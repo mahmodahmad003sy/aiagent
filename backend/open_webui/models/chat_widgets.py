@@ -13,8 +13,16 @@ from open_webui.internal.db import Base, get_async_db_context
 from open_webui.utils.widget_security.identity import canonical_origin
 from open_webui.utils.widget_security.policy import PolicyOverride
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import JSON, BigInteger, Boolean, Column, ForeignKey, Index, Text, delete, select, update
+from sqlalchemy import JSON, BigInteger, Boolean, Column, ForeignKey, Index, String, Text, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+
+
+class WidgetBudgetLedger(Base):
+    __tablename__ = 'widget_budget_ledger'
+
+    owner_key = Column(String(64), primary_key=True)
+    touched = Column(BigInteger, nullable=False)
+    state = Column(JSON, nullable=False)
 
 
 def generate_widget_token() -> str:
@@ -565,11 +573,13 @@ class ChatWidgetSessionTable:
         widget_id: str,
         form_data: ChatWidgetSessionForm,
         db: Optional[AsyncSession] = None,
+        *,
+        session_id: str | None = None,
     ) -> ChatWidgetSessionModel:
         async with get_async_db_context(db) as db:
             now = int(time.time())
             session = ChatWidgetSession(
-                id=str(uuid.uuid4()),
+                id=session_id or str(uuid.uuid4()),
                 widget_id=widget_id,
                 message_count=0,
                 created_at=now,

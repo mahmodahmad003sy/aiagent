@@ -1652,6 +1652,15 @@ async def generate_chat_completion(
     if not is_streaming_request:
         payload.pop('stream_options', None)
 
+    from open_webui.utils.widget_security.budgets import meter_stream, reported_usage, reserve_chat, settle
+
+    budget_ticket = await reserve_chat(
+        payload, 'responses' if is_responses else 'openai',
+        external_tokens=getattr(request.state, 'widget_rag_tokens', 0),
+        context_window=api_config.get('widget_context_window'),
+        reasoning=is_openai_new_model(payload.get('model', '')),
+        stream_usage=api_config.get('widget_stream_usage', 'api.openai.com' in url),
+    )
     payload = JSONCodec.dumps(payload)
 
     r = None
@@ -1669,6 +1678,7 @@ async def generate_chat_completion(
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(stream=is_streaming_request),
+            allow_redirects=budget_ticket is None,
         )
 
         # Check if response is SSE
@@ -1715,8 +1725,9 @@ async def generate_chat_completion(
                     )
 
             streaming = True
+            source = stream_wrapper(r)
             return StreamingResponse(
-                stream_wrapper(r),
+                meter_stream(source, budget_ticket) if budget_ticket is not None else source,
                 status_code=r.status,
                 headers=_clean_proxy_headers(r.headers),
             )
@@ -1745,6 +1756,8 @@ async def generate_chat_completion(
                     return PlainTextResponse(status_code=r.status, content=response, headers=retry_headers)
 
             # Convert Responses API result to simple format
+            if budget_ticket is not None:
+                await settle(budget_ticket, reported_usage(response))
             if is_responses and isinstance(response, dict):
                 response = convert_responses_result(response)
 

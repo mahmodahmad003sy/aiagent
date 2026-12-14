@@ -42,6 +42,7 @@ from open_webui.utils.models import get_all_models, get_filtered_models
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.widget_crawl_jobs import request_cancel as request_widget_job_cancel
 from open_webui.utils.widget_security.context import Actor
+from open_webui.utils.widget_security import budgets
 from open_webui.utils.widget_security.credentials import contains_likely_secret
 from open_webui.utils.widget_security.http import WidgetRoute, authorize, bind_context, record_effect
 from open_webui.utils.widget_security.identity import (
@@ -194,7 +195,7 @@ async def widget_bridge_call(request: Request, http_response: Response,
         raise HTTPException(400, 'Unsupported app method')
     if uses_private_credentials(form.name, form.arguments):
         raise HTTPException(403, PRIVATE_SIGN_IN_REQUIRED)
-    context = bind_context(request, widget, Actor.VISITOR, session=session)
+    context = bind_context(request, widget, Actor.VISITOR, session=session, turn_id=app.get('turn_id'))
     operation = Operation.EXECUTE if form.name == 'tools/call' else Operation.READ_RESOURCE
     authorize(context, operation, tool_id, Destination.TOOL)
     from open_webui.utils.plugin import get_tool_module_from_cache
@@ -211,6 +212,9 @@ async def widget_bridge_call(request: Request, http_response: Response,
         claim_request(get_app(form.app_id, session.id), form.request_id)
     except ValueError:
         raise HTTPException(409, 'App request is unavailable') from None
+    from open_webui.utils.widget_security.budgets import tool_attempt
+
+    await tool_attempt(context)
     started = time.perf_counter()
     task = asyncio.create_task(call_bridge_app(
         module, form.name, form.arguments, bridge_request, bridge_user, tool_id, bridge_chat_id,
@@ -826,6 +830,7 @@ async def create_public_widget_chat_message(
     widget, owner = await _get_public_widget(request, db, token=token, widget_id=form_data.widget_id, check_model=False)
     await _ensure_public_rate_limit(request, widget, form_data.visitor_id or form_data.session_id)
     _set_public_cors_headers(http_response, request, widget)
+    budgets.check_message(form_data.message, lambda message: budgets.count_tokens(message, widget.model_id))
     if contains_likely_secret(form_data.message, private_tools=widget.mcp_enabled or widget.mcp_apps_enabled):
         raise HTTPException(422, PRIVATE_SIGN_IN_REQUIRED, headers=dict(http_response.headers))
     if (widget.mcp_enabled or widget.mcp_apps_enabled) and not form_data.request_id:
@@ -833,22 +838,48 @@ async def create_public_widget_chat_message(
     context = bind_context(request, widget, Actor.VISITOR)
     authorize(context, Operation.ACCEPT_MESSAGE, widget.id, Destination.WIDGET,
               Attributes(message_chars=len(form_data.message)))
-    await _ensure_model_access(request, widget.model_id, owner, db)
-
     session, previous_session_end = await _resolve_public_session(
         request, widget, owner, form_data.session_id, form_data.visitor_id, db,
         capability=form_data.session_capability,
     )
+    visitor = session.visitor_id if session else form_data.visitor_id or str(uuid4())
+    network = request.client.host if request.client else ''
+    assistant_message_id = str(uuid4())
+    # Create the session ID up front so the first turn and every resume use the same bucket.
+    session_id = session.id if session else str(uuid4())
+    scope = budgets.scope_for(widget.user_id, widget.id, visitor, network, session_id, assistant_message_id)
+    await budgets.ledger.admit(scope)
+    scope_token = budgets.active_scope.set(scope)
+    request.state.widget_budget_task = None
+    try:
+        return await _run_public_widget_chat(
+            request, http_response, form_data, db, widget, owner, session,
+            previous_session_end, visitor, session_id, assistant_message_id,
+        )
+    finally:
+        budgets.active_scope.reset(scope_token)
+        if request.state.widget_budget_task is None:
+            await budgets.ledger.release(scope)
+
+
+async def _run_public_widget_chat(
+    request, http_response, form_data, db, widget, owner, session,
+    previous_session_end, visitor, session_id, assistant_message_id,
+):
+    from open_webui.utils.widget_security.budgets import BudgetExceeded, LIMIT_MESSAGE, TURN_SECONDS, active_scope, ledger
+
+    scope = active_scope.get()
+    await _ensure_model_access(request, widget.model_id, owner, db)
     new_session = session is None
     if new_session:
         session = await ChatWidgetSessions.insert_new_session(
             widget.id,
             ChatWidgetSessionForm(
-                visitor_id=form_data.visitor_id or str(uuid4()),
+                visitor_id=visitor,
                 session_epoch=widget.session_epoch,
                 model_id=widget.model_id,
             ),
-            db=db,
+            db=db, session_id=session_id,
         )
 
     capability = issue_session_capability(widget, session, request_origin(request))
@@ -877,7 +908,6 @@ async def create_public_widget_chat_message(
         raise
 
     user_message_id = str(uuid4())
-    assistant_message_id = str(uuid4())
     context = bind_context(request, widget, Actor.VISITOR, session=session, turn_id=assistant_message_id)
 
     system_prompt = widget_system_prompt(widget.system_prompt)
@@ -928,12 +958,17 @@ async def create_public_widget_chat_message(
     widget_id, session_id, model_id, owner_id = widget.id, session.id, widget.model_id, widget.user_id
 
     saved_assistant = None
+    entered = False
 
     async def run_turn():
-        nonlocal saved_assistant
+        nonlocal saved_assistant, entered
+        entered = True
         started = time.perf_counter()
         try:
-            await request.app.state.CHAT_COMPLETION_HANDLER(request, form_payload, user=owner)
+            async with asyncio.timeout(TURN_SECONDS):
+                await request.app.state.CHAT_COMPLETION_HANDLER(request, form_payload, user=owner)
+        except (BudgetExceeded, TimeoutError):
+            turn.handle_event({'type': 'chat:message:error', 'data': {'error': {'content': LIMIT_MESSAGE}}})
         except Exception:
             turn.handle_event({'type': 'chat:message:error', 'data': {'error': {'content': WIDGET_ERROR_MESSAGE}}})
         finally:
@@ -950,10 +985,20 @@ async def create_public_widget_chat_message(
                     await ChatWidgetSessions.update_chat_link(session_id, chat_last_message_id=assistant_message_id)
             finally:
                 unregister_widget_turn(assistant_message_id)
-                turn.queue.put_nowait(None)
-                await _redact_session(chat_id, owner_id, session_id, widget_id)
+                try:
+                    await ledger.release(scope)
+                finally:
+                    turn.queue.put_nowait(None)
+                    await _redact_session(chat_id, owner_id, session_id, widget_id)
 
     task = asyncio.create_task(run_turn())
+    request.state.widget_budget_task = task
+
+    def release_unstarted(_):
+        if not entered:
+            asyncio.create_task(ledger.release(scope))
+
+    task.add_done_callback(release_unstarted)
     turn.task = task
 
     if form_data.stream:
@@ -1015,7 +1060,7 @@ async def create_public_widget_chat_message(
         created_at=message.created_at,
         assistant_created_at=saved_assistant.created_at if saved_assistant else None,
         error=bool(turn.error),
-        content=turn.content if not turn.error else WIDGET_ERROR_MESSAGE,
+        content=turn.content if not turn.error else LIMIT_MESSAGE if turn.error == LIMIT_MESSAGE else WIDGET_ERROR_MESSAGE,
         new_session=new_session,
         previous_session_end=previous_session_end,
     )

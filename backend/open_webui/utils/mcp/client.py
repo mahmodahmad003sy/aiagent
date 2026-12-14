@@ -224,6 +224,9 @@ class MCPClient:
 
         if self.widget_session_id and (is_credential_tool(function_name, function_args) or not await self.widget_access_active()):
             return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]
+        from open_webui.utils.widget_security.budgets import tool_attempt
+
+        await tool_attempt(self.widget_context)
         result = await self.session.call_tool(function_name, function_args, read_timeout_seconds=tool_call_timeout)
         # A login gate means the operation has NOT started. Pause it privately;
         # never retry arbitrary errors or writes whose outcome is uncertain.
@@ -235,6 +238,7 @@ class MCPClient:
             uri = (meta.get('ui') or {}).get('resourceUri')
             if (uri and await authenticate(self, self.widget_turn, self.widget_session_id, uri)
                     and getattr(self.widget_turn, 'allow_apps', True) and await self.widget_access_active()):
+                await tool_attempt(self.widget_context)
                 result = await self.session.call_tool(function_name, function_args, read_timeout_seconds=tool_call_timeout)
             else:
                 return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]

@@ -89,9 +89,12 @@ class WidgetTurn:
             return
 
         if event_type == 'chat:message:error' or (event_type == 'chat:completion' and data.get('error')):
+            from open_webui.utils.widget_security.budgets import LIMIT_MESSAGE
+
             error = data.get('error')
             self.error = (error.get('content') if isinstance(error, dict) else str(error)) or 'error'
-            self.queue.put_nowait({'widget_error': {'message': WIDGET_ERROR_MESSAGE}})
+            message = LIMIT_MESSAGE if self.error == LIMIT_MESSAGE else WIDGET_ERROR_MESSAGE
+            self.queue.put_nowait({'widget_error': {'message': message}})
             return
 
         if event_type == 'chat:completion':
