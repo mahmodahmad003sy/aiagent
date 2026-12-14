@@ -43,13 +43,12 @@ from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.widget_crawl_jobs import request_cancel as request_widget_job_cancel
 from open_webui.utils.widget_security.context import Actor
 from open_webui.utils.widget_security import budgets
-from open_webui.utils.widget_security.credentials import contains_likely_secret
 from open_webui.utils.widget_security.http import WidgetRoute, authorize, bind_context, record_effect
 from open_webui.utils.widget_security.identity import (
     PRIVATE_SIGN_IN_REQUIRED, canonical_origin, issue_session_capability, request_origin, scoped_visitor_id,
     valid_session_capability,
 )
-from open_webui.utils.widget_security.pipeline import Attributes, Destination, Reason
+from open_webui.utils.widget_security.pipeline import Destination, Reason
 from open_webui.utils.widget_security.policy import Operation, PLATFORM_MESSAGE_LIMIT
 from open_webui.utils.widget_knowledge_sync import delete_widget_knowledge
 from open_webui.utils.widget_secrets import redact_widget_session_secrets
@@ -261,6 +260,9 @@ async def widget_bridge_call(request: Request, http_response: Response,
         result = await asyncio.wait_for(_await_app_request(request, task), timeout=60)
         if not await current_widget_session(context):
             raise HTTPException(403, 'This conversation has ended')
+        from open_webui.utils.widget_security.delivery import approve_app_data
+
+        approve_app_data(context, result)
         return result
     except asyncio.CancelledError:
         if asyncio.current_task().cancelling():
@@ -709,6 +711,27 @@ def _message_content_as_text(content) -> str:
     return '' if content is None else str(content)
 
 
+async def _approved_session_history(widget, session, db=None):
+    from open_webui.utils.widget_security.delivery import restored_text
+
+    messages = await ChatWidgetMessages.get_messages_by_session_id_and_widget_id(session.id, widget.id, db=db)
+    history = []
+    for message in messages:
+        if message.role not in {'user', 'assistant'}:
+            continue
+        text = restored_text(message.content, message.role, message.approved_source_urls or (),
+                             private_tools=widget.mcp_enabled or widget.mcp_apps_enabled)
+        error = message.error
+        if error and not (isinstance(error, dict) and error.get('content') in {WIDGET_ERROR_MESSAGE, budgets.LIMIT_MESSAGE}):
+            text = WIDGET_ERROR_MESSAGE
+            error = {'content': WIDGET_ERROR_MESSAGE}
+        if text != message.content or error != message.error:
+            await ChatWidgetMessages.update_message_content(message.id, content=text, error=error, db=db)
+            message = message.model_copy(update={'content': text, 'error': error})
+        history.append(message)
+    return history
+
+
 async def _ensure_widget_folder(widget: ChatWidgetModel) -> str:
     if widget.folder_id and await Folders.get_folder_by_id_and_user_id(widget.folder_id, widget.user_id):
         return widget.folder_id
@@ -738,7 +761,7 @@ async def _ensure_session_chat(
     folder_id = await _ensure_widget_folder(widget)
 
     # Backfill sessions created before V2 or sessions whose owner chat was deleted.
-    existing = await ChatWidgetMessages.get_messages_by_session_id_and_widget_id(session.id, widget.id)
+    existing = await _approved_session_history(widget, session)
     history: dict[str, dict] = {}
     flat: list[dict] = []
     last_id: Optional[str] = None
@@ -746,7 +769,7 @@ async def _ensure_session_chat(
     for message in existing:
         if message.role not in {'user', 'assistant'}:
             continue
-        content = _message_content_as_text(message.content)
+        content = message.content
         if message.role == 'user' and first_user_text is None:
             first_user_text = content
         message_id = str(uuid4())
@@ -756,6 +779,7 @@ async def _ensure_session_chat(
             'childrenIds': [],
             'role': message.role,
             'content': content,
+            'meta': {'widget_approved_source_urls': message.approved_source_urls or []},
             'timestamp': message.created_at,
             **(
                 {'model': widget.model_id, 'done': True}
@@ -765,7 +789,8 @@ async def _ensure_session_chat(
         }
         if last_id:
             history[last_id]['childrenIds'].append(message_id)
-        flat.append({'role': message.role, 'content': content})
+        flat.append({'role': message.role, 'content': content,
+                     'meta': {'widget_approved_source_urls': message.approved_source_urls or []}})
         last_id = message_id
 
     chat_id = str(uuid4())
@@ -789,6 +814,7 @@ async def _ensure_session_chat(
                 },
             },
         ),
+        internal_meta={'widget_session_id': session.id},
     )
     await ChatWidgetSessions.update_chat_link(session.id, chat_id=chat_id, chat_last_message_id=last_id)
 
@@ -811,6 +837,7 @@ async def _save_assistant_message(
     parent_message_id: Optional[str] = None,
     error: Optional[dict | str] = None,
     db: AsyncSession | None = None,
+    approved_source_urls: list[str] | None = None,
 ) -> ChatWidgetMessageModel:
     return await ChatWidgetMessages.insert_new_message(
         session_id,
@@ -822,6 +849,7 @@ async def _save_assistant_message(
             model_id=model_id,
             done=True,
             usage=usage,
+            approved_source_urls=approved_source_urls,
             error=error,
         ),
         db=db,
@@ -894,13 +922,13 @@ async def create_public_widget_chat_message(
     await _ensure_public_rate_limit(request, widget, form_data.visitor_id or form_data.session_id)
     _set_public_cors_headers(http_response, request, widget)
     budgets.check_message(form_data.message, lambda message: budgets.count_tokens(message, widget.model_id))
-    if contains_likely_secret(form_data.message, private_tools=widget.mcp_enabled or widget.mcp_apps_enabled):
-        raise HTTPException(422, PRIVATE_SIGN_IN_REQUIRED, headers=dict(http_response.headers))
+    from open_webui.utils.widget_security.delivery import approve_input
+
+    context = bind_context(request, widget, Actor.VISITOR)
+    approved_message = approve_input(context, form_data.message,
+                                     private_tools=widget.mcp_enabled or widget.mcp_apps_enabled)
     if (widget.mcp_enabled or widget.mcp_apps_enabled) and not form_data.request_id:
         raise HTTPException(422, 'A request ID is required for a widget with connected apps')
-    context = bind_context(request, widget, Actor.VISITOR)
-    authorize(context, Operation.ACCEPT_MESSAGE, widget.id, Destination.WIDGET,
-              Attributes(message_chars=len(form_data.message)))
     session, previous_session_end = await _resolve_public_session(
         request, widget, owner, form_data.session_id, form_data.visitor_id, db,
         capability=form_data.session_capability,
@@ -917,7 +945,7 @@ async def create_public_widget_chat_message(
     try:
         return await _run_public_widget_chat(
             request, http_response, form_data, db, widget, owner, session,
-            previous_session_end, visitor, session_id, assistant_message_id,
+            previous_session_end, visitor, session_id, assistant_message_id, approved_message,
         )
     finally:
         budgets.active_scope.reset(scope_token)
@@ -927,9 +955,11 @@ async def create_public_widget_chat_message(
 
 async def _run_public_widget_chat(
     request, http_response, form_data, db, widget, owner, session,
-    previous_session_end, visitor, session_id, assistant_message_id,
+    previous_session_end, visitor, session_id, assistant_message_id, approved_message,
 ):
     from open_webui.utils.widget_security.budgets import BudgetExceeded, LIMIT_MESSAGE, TURN_SECONDS, active_scope, ledger
+    from open_webui.utils.chat_id import TEMPORARY_CHAT_ID_PREFIX
+    from open_webui.utils.widget_security.context import widget_trace
 
     scope = active_scope.get()
     await _ensure_model_access(request, widget.model_id, owner, db)
@@ -948,7 +978,8 @@ async def _run_public_widget_chat(
     capability = issue_session_capability(widget, session, request_origin(request))
     # Credentials from earlier turns must be masked before the pipeline reloads the history.
     await _redact_session(session.chat_id, widget.user_id, session.id, widget.id)
-    chat_id, parent_message_id = await _ensure_session_chat(widget, session, form_data.message)
+    chat_id, parent_message_id = await _ensure_session_chat(widget, session, approved_message)
+    previous = await _approved_session_history(widget, session, db=db)
 
     message_id = None
     if form_data.request_id and not new_session:
@@ -957,7 +988,7 @@ async def _run_public_widget_chat(
         message_id = str(UUID(hex=scoped_visitor_id(session.id, f'chat-request:{form_data.request_id}')[:32], version=4))
     try:
         message = await ChatWidgetMessages.insert_new_message(
-            session.id, widget.id, ChatWidgetMessageForm(role='user', content=form_data.message, model_id=widget.model_id),
+            session.id, widget.id, ChatWidgetMessageForm(role='user', content=approved_message, model_id=widget.model_id),
             db=db, message_id=message_id,
         )
     except IntegrityError:
@@ -982,23 +1013,29 @@ async def _run_public_widget_chat(
     messages = []
     if system_prompt:
         messages.append({'role': 'system', 'content': system_prompt + '\n\n' + WIDGET_RESPONSE_INSTRUCTION})
-    messages.append({'role': 'user', 'content': form_data.message})
+    messages.extend({'role': entry.role, 'content': entry.content}
+                    for entry in previous[-PUBLIC_WIDGET_RESUME_MESSAGE_LIMIT:] if not entry.error)
+    messages.append({'role': 'user', 'content': approved_message})
+
+    owner_turn = await Chats.insert_chat_turn(chat_id, owner, {
+        'id': user_message_id, 'parentId': parent_message_id, 'childrenIds': [],
+        'role': 'user', 'content': approved_message, 'models': [widget.model_id],
+    }, [{'model_id': widget.model_id, 'message_id': assistant_message_id}])
+    from open_webui.socket.main import sio
+    from open_webui.utils.widget_security.delivery import project_owner_turn
+
+    await sio.emit('events', {'chat_id': chat_id, 'message_id': assistant_message_id,
+                              'user_id': widget.user_id, 'shared': True,
+                              'data': {'type': 'chat:messages', 'data': project_owner_turn(owner_turn)}},
+                   room=f'user:{widget.user_id}')
 
     form_payload = {
         'model': widget.model_id,
         'messages': messages,
         'stream': True,
-        'chat_id': chat_id,
+        # Reuse the internal streaming/tool path without its saved-chat writers.
+        'chat_id': TEMPORARY_CHAT_ID_PREFIX + assistant_message_id,
         'id': assistant_message_id,
-        'user_message': {
-            'id': user_message_id,
-            'parentId': parent_message_id,
-            'childrenIds': [],
-            'role': 'user',
-            'content': form_data.message,
-            'timestamp': int(time.time()),
-            'models': [widget.model_id],
-        },
         'params': {'tool_approval_mode': 'full'},
         'features': {},
     }
@@ -1029,6 +1066,7 @@ async def _run_public_widget_chat(
         entered = True
         started = time.perf_counter()
         effect_token = effect_context.set(context)
+        trace_token = widget_trace.set(context.trace_id)
         try:
             async with asyncio.timeout(TURN_SECONDS):
                 await request.app.state.CHAT_COMPLETION_HANDLER(request, form_payload, user=owner)
@@ -1037,31 +1075,52 @@ async def _run_public_widget_chat(
         except Exception:
             turn.handle_event({'type': 'chat:message:error', 'data': {'error': {'content': WIDGET_ERROR_MESSAGE}}})
         finally:
-            effect_context.reset(effect_token)
             try:
-                if not turn.revoked:
-                    if turn.final_text is None and not turn.error and turn.content:
-                        turn.queue.put_nowait({'widget_final': {'content': turn.content}})
+                if not turn.revoked and await current_widget_session(context):
+                    turn.prepare(context)
                     record_effect(context, Operation.SEND_MODEL, started,
                                   reason=Reason.EFFECT_FAILED if turn.error else Reason.ALLOWED, usage=turn.usage)
                     saved_assistant = await _save_assistant_message(
                         session_id, widget_id, model_id, turn.content, parent_message_id=message.id,
                         usage=turn.usage, error={'content': turn.error} if turn.error else None, db=None,
+                        approved_source_urls=turn.approved_source_urls,
                     )
+                    owner_reply = {'done': True, 'content': turn.content,
+                                   'meta': {'widget_approved_source_urls': turn.approved_source_urls}}
+                    if turn.error:
+                        owner_reply['error'] = {'content': turn.error}
+                    await Chats.upsert_message_to_chat_by_id_and_message_id(chat_id, assistant_message_id, owner_reply)
                     await ChatWidgetSessions.update_chat_link(session_id, chat_last_message_id=assistant_message_id)
+                    if not turn.revoked and await current_widget_session(context):
+                        await sio.emit('events', {'chat_id': chat_id, 'message_id': assistant_message_id,
+                                                  'data': {'type': 'chat:completion', 'data': owner_reply}},
+                                       room=f'user:{owner_id}')
+                        turn.release()
+                    else:
+                        turn.revoked = True
+                        turn.clear_events()
+                else:
+                    turn.revoked = True
+                    turn.fail()
             finally:
                 unregister_widget_turn(assistant_message_id)
                 try:
                     await ledger.release(scope)
                 finally:
+                    if turn.queue.full():
+                        turn.clear_events()
                     turn.queue.put_nowait(None)
-                    await _redact_session(chat_id, owner_id, session_id, widget_id)
+                    effect_context.reset(effect_token)
+                    widget_trace.reset(trace_token)
 
     task = asyncio.create_task(run_turn())
     request.state.widget_budget_task = task
 
     def release_unstarted(_):
         if not entered:
+            unregister_widget_turn(assistant_message_id)
+            turn.clear_events()
+            turn.queue.put_nowait(None)
             asyncio.create_task(ledger.release(scope))
 
     task.add_done_callback(release_unstarted)
@@ -1098,7 +1157,7 @@ async def _run_public_widget_chat(
                     turn.allow_apps = False
                     cancel_session(session_id, turn_id=assistant_message_id)
                     revoke_session(session_id, turn_id=assistant_message_id)
-            if saved_assistant:
+            if saved_assistant and not turn.revoked:
                 receipt = {'id': saved_assistant.id, 'created_at': saved_assistant.created_at, 'session_id': session_id}
                 yield f'data: {JSONCodec.dumps({"widget_saved": receipt})}\n\n'
             yield 'data: [DONE]\n\n'
@@ -1116,6 +1175,8 @@ async def _run_public_widget_chat(
             raise
         raise HTTPException(403, 'This conversation has ended') from None
     http_response.headers['Cache-Control'] = 'no-store'
+    if turn.revoked:
+        raise HTTPException(403, 'This conversation has ended')
     return PublicWidgetChatResponse(
         widget_id=widget.id,
         session_id=session.id,
@@ -1126,7 +1187,7 @@ async def _run_public_widget_chat(
         created_at=message.created_at,
         assistant_created_at=saved_assistant.created_at if saved_assistant else None,
         error=bool(turn.error),
-        content=turn.content if not turn.error else LIMIT_MESSAGE if turn.error == LIMIT_MESSAGE else WIDGET_ERROR_MESSAGE,
+        content=turn.content,
         new_session=new_session,
         previous_session_end=previous_session_end,
     )
@@ -1207,15 +1268,16 @@ async def resume_public_widget_session(
     context = bind_context(request, widget, Actor.VISITOR, session=session)
     authorize(context, Operation.RELEASE, session.id, Destination.VISITOR)
     await _redact_session(session.chat_id, widget.user_id, session.id, widget.id)
-    stored = await ChatWidgetMessages.get_messages_by_session_id_and_widget_id(session.id, widget.id, db=db)
+    stored = await _approved_session_history(widget, session, db=db)
+
     messages = [
         PublicWidgetResumeMessage(
             id=message.id,
             created_at=message.created_at,
             feedback_vote=message.feedback_vote,
-            feedback=message.feedback,
+            feedback=_approved_feedback(message.feedback),
             role=message.role,
-            content=_message_content_as_text(message.content) if not message.error else WIDGET_ERROR_MESSAGE,
+            content=message.content,
             error=bool(message.error),
         )
         for message in stored
@@ -1231,6 +1293,24 @@ class PublicWidgetFeedbackForm(PublicWidgetSessionResumeForm):
     vote: Literal[-1, 1]
     score: Optional[int] = Field(default=None, ge=1, le=5, strict=True)
     comment: Optional[str] = Field(default=None, max_length=2000)
+
+
+def _approved_feedback(feedback):
+    from open_webui.utils.widget_security.delivery import app_data_is_approved
+
+    return feedback if app_data_is_approved(feedback) else None
+
+
+def _approved_widget_message(message, widget):
+    from open_webui.utils.widget_security.delivery import restored_text
+
+    view = ChatWidgetMessageModel.model_validate(message)
+    return view.model_copy(update={
+        'content': restored_text(view.content, view.role, view.approved_source_urls or (),
+                                 private_tools=widget.mcp_enabled or widget.mcp_apps_enabled),
+        'error': {'content': WIDGET_ERROR_MESSAGE} if view.error else None,
+        'feedback': _approved_feedback(view.feedback),
+    })
 
 
 @router.post('/public/feedback')
@@ -1253,8 +1333,13 @@ async def save_public_widget_feedback(
     if (not message or message.widget_id != widget.id or message.session_id != session.id
             or message.role != 'assistant' or not message.done or message.error):
         raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    from open_webui.utils.widget_security.delivery import text_is_approved
+
+    comment = (form_data.comment or '').strip()
+    if comment and not text_is_approved(comment, private_tools=widget.mcp_enabled or widget.mcp_apps_enabled):
+        raise HTTPException(422, 'The widget could not accept this feedback')
     message.feedback_vote = form_data.vote
-    message.feedback = {'score': form_data.score, 'comment': (form_data.comment or '').strip() or None,
+    message.feedback = {'score': form_data.score, 'comment': comment or None,
                         'updated_at': int(time.time())}
     await db.commit()
     return {'vote': message.feedback_vote, **message.feedback}
@@ -1285,8 +1370,8 @@ async def get_widget_feedback(
     rows = (await db.execute(statement.order_by(ChatWidgetMessage.created_at.desc(),
             ChatWidgetMessage.id.desc()).offset(skip).limit(limit + 1))).all()
     return {'has_more': len(rows) > limit, 'items': [
-        {'answer': ChatWidgetMessageModel.model_validate(answer),
-         'question': ChatWidgetMessageModel.model_validate(prompt) if prompt else None,
+        {'answer': _approved_widget_message(answer, widget),
+         'question': _approved_widget_message(prompt, widget) if prompt else None,
          'visitor_id': session.visitor_id, 'chat_id': session.chat_id}
         for answer, prompt, session in rows[:limit]]}
 
@@ -1326,7 +1411,8 @@ async def get_widget_session_messages(
     if not session:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
 
-    return await ChatWidgetMessages.get_messages_by_session_id_and_widget_id(session.id, widget.id, db=db)
+    messages = await ChatWidgetMessages.get_messages_by_session_id_and_widget_id(session.id, widget.id, db=db)
+    return [_approved_widget_message(message, widget) for message in messages]
 
 
 @router.delete('/{widget_id}/sessions/{session_id}', response_model=bool)

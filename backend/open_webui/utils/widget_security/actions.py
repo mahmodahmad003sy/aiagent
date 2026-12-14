@@ -261,6 +261,9 @@ async def authorize_action(context, server_id, server, name, channel, schema, ar
         if channel == 'model' and (not turn or not turn.allow_apps):
             raise HTTPException(409, 'This action requires confirmation in the widget')
         challenge = await create_approval(context, binding, action, arguments, server.destination)
+        from open_webui.utils.widget_security.delivery import approve_app_data
+
+        approve_app_data(context, challenge)
         if channel == 'app':
             raise HTTPException(409, {'widget_action_confirmation': challenge})
         turn.queue.put_nowait({'widget_action_confirmation': challenge})

@@ -91,8 +91,8 @@ async def authenticate(client, turn, session_id, resource_uri):
     app_id = secrets.token_urlsafe(32)
     pending = PendingApp(session_id, allowed, turn_id=getattr(turn, 'message_id', None))
     _apps[app_id] = pending
-    turn.queue.put_nowait({'widget_app': {'id': app_id, 'html': html}})
     try:
+        turn.queue.put_nowait({'widget_app': {'id': app_id, 'html': html}})
         async with asyncio.timeout(APP_TIMEOUT):
             while True:
                 try:
@@ -151,7 +151,7 @@ async def authenticate(client, turn, session_id, resource_uri):
                 future.set_result(data)
                 if not data.get('isError') and (data.get('structuredContent') or {}).get('authenticated') is True:
                     return True
-    except TimeoutError:
+    except (TimeoutError, asyncio.QueueFull):
         return False
     finally:
         pending.closed = True
@@ -161,7 +161,10 @@ async def authenticate(client, turn, session_id, resource_uri):
             arguments.clear()
             if not future.done():
                 future.set_result({'content': [{'type': 'text', 'text': 'Sign-in form closed.'}], 'isError': True})
-        turn.queue.put_nowait({'widget_app_closed': {'id': app_id}})
+        try:
+            turn.queue.put_nowait({'widget_app_closed': {'id': app_id}})
+        except asyncio.QueueFull:
+            pass
 
 
 def cancel_session(session_id, *, turn_id=None):

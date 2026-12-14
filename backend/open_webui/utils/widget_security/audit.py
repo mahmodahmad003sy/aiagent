@@ -72,6 +72,19 @@ def install_log_filters(secret_key: str):
     log.setLevel(logging.INFO)
     if secret_key:
         _scope_key = hmac.digest(secret_key.encode(), b'open-webui/widget-audit-scope', 'sha256')
+    factory = logging.getLogRecordFactory()
+    if not getattr(factory, '_widget_protected', False):
+        redaction = WidgetLogFilter()
+
+        def protected_record(*args, **kwargs):
+            record = factory(*args, **kwargs)
+            if not redaction.filter(record):
+                record.msg, record.args = 'Widget request diagnostic suppressed', ()
+                record.exc_info = record.exc_text = record.stack_info = None
+            return record
+
+        protected_record._widget_protected = True
+        logging.setLogRecordFactory(protected_record)
     for handler in logging.getLogger().handlers:
         if not any(isinstance(item, WidgetLogFilter) for item in handler.filters):
             handler.addFilter(WidgetLogFilter())

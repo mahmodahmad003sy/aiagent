@@ -268,6 +268,7 @@ class ChatWidgetMessage(Base):
     done = Column(Boolean, nullable=False, default=True)
     error = Column(JSON, nullable=True)
     usage = Column(JSON, nullable=True)
+    approved_source_urls = Column(JSON, nullable=True)
     created_at = Column(BigInteger, nullable=False, index=True)
     updated_at = Column(BigInteger, nullable=False)
 
@@ -360,6 +361,7 @@ class ChatWidgetMessageModel(BaseModel):
     done: bool = True
     error: Optional[dict | str] = None
     usage: Optional[dict] = None
+    approved_source_urls: list[str] | None = None
     created_at: int
     updated_at: int
 
@@ -441,6 +443,7 @@ class ChatWidgetMessageForm(BaseModel):
     done: bool = True
     error: Optional[dict | str] = None
     usage: Optional[dict] = None
+    approved_source_urls: list[str] | None = None
     model_config = ConfigDict(extra='forbid')
 
 

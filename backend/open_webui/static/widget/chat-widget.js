@@ -784,12 +784,6 @@
 						setMessageText(assistant, fullText);
 						return;
 					}
-					var delta = extractDelta(data);
-					if (delta) {
-						setStatus('Typing');
-						fullText += delta;
-						setMessageText(assistant, fullText);
-					}
 				} catch (error) {
 					// Ignore non-JSON SSE comments or provider-specific keepalives.
 				}
@@ -799,15 +793,6 @@
 		return pump().finally(function () { Object.keys(privateApps).forEach(function (id) { privateApps[id](); }); }).then(function () {
 			if (fullText && !isOpen) bumpUnread();
 		});
-	}
-
-	function extractDelta(data) {
-		var choice = data && data.choices && data.choices[0];
-		if (!choice) return '';
-		if (choice.delta && typeof choice.delta.content === 'string') return choice.delta.content;
-		if (choice.message && typeof choice.message.content === 'string') return choice.message.content;
-		if (typeof choice.text === 'string') return choice.text;
-		return '';
 	}
 
 	function addMessage(role, text, options) {

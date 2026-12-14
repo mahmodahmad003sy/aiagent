@@ -3,24 +3,45 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 from typing import Optional
 from urllib.parse import urlsplit, quote
 
-from open_webui.utils.misc import get_output_text
-from open_webui.utils.widget_security.credentials import safe_widget_text
-
-WIDGET_ERROR_MESSAGE = 'The assistant could not respond. Please try again.'
+from open_webui.utils.widget_security.delivery import (
+    MAX_ANSWER_BYTES, WIDGET_ERROR_MESSAGE, approved_answer, safe_http_url, text_is_approved,
+)
 
 _turns: dict[str, 'WidgetTurn'] = {}
+
+
+class WidgetEventQueue(asyncio.Queue):
+    def __init__(self):
+        super().__init__(maxsize=32)
+        self.bytes_pending = 0
+
+    def put_nowait(self, item):
+        size = len(json.dumps(item, ensure_ascii=False).encode('utf-8', 'replace'))
+        if self.bytes_pending + size > 3 * 1024 * 1024:
+            raise asyncio.QueueFull
+        super().put_nowait((item, size))
+        self.bytes_pending += size
+
+    def get_nowait(self):
+        item, size = super().get_nowait()
+        self.bytes_pending -= size
+        return item
 
 
 class WidgetTurn:
     def __init__(self, message_id: str):
         self.message_id = message_id
-        self.queue: asyncio.Queue = asyncio.Queue()
+        self.queue = WidgetEventQueue()
         self.text_parts: list[str] = []
+        self.text_bytes = 0
         self.final_text: Optional[str] = None
+        self.content = ''
+        self.approved_source_urls: list[str] = []
         self.error: Optional[str] = None
         self.usage: Optional[dict] = None
         self.sources: dict[str, str] = {}
@@ -28,22 +49,53 @@ class WidgetTurn:
         self.task: asyncio.Task | None = None
         self.revoked = False
 
-    @property
-    def content(self) -> str:
+    def clear_events(self):
+        while not self.queue.empty():
+            self.queue.get_nowait()
+
+    def fail(self, message=WIDGET_ERROR_MESSAGE):
+        self.error = message
+        self.text_parts.clear()
+        self.final_text = None
+        self.clear_events()
+
+    def prepare(self, context):
         text = self.final_text if self.final_text is not None else ''.join(self.text_parts)
-        if not text or self.error:
-            return text
-        safe = safe_widget_text(text)
-        if safe != text:
-            return safe
+        self.final_text = None
+        self.text_parts.clear()
+        if not text and not self.error:
+            self.fail()
+        if self.error:
+            self.content = self.error
+            return
         links = []
         for url, title in self.sources.items():
             if url in text:
                 continue
             label = re.sub(r'[\[\]\\\r\n<>]', ' ', title).strip()[:160] or 'Source'
-            encoded_url = quote(url, safe=":/?#[]@!$&'()*+,;=%~_-.")
-            links.append(f'- [{label}](<{encoded_url}>)')
-        return text + ('\n\n**Source links**\n' + '\n'.join(links) if links else '')
+            links.append(f'- [{label}](<{url}>)')
+        candidate = text + ('\n\n**Source links**\n' + '\n'.join(links) if links else '')
+        self.content = approved_answer(context, candidate, self.sources)
+        if self.content == candidate:
+            self.approved_source_urls = list(self.sources)
+
+    def release(self):
+        if self.queue.qsize() > self.queue.maxsize - 3 or self.queue.bytes_pending > 2 * 1024 * 1024:
+            self.clear_events()
+        if self.error:
+            self.queue.put_nowait({'widget_error': {'message': self.error}})
+        else:
+            self.queue.put_nowait({'choices': [{'delta': {'content': self.content}}]})
+            self.queue.put_nowait({'widget_final': {'content': self.content}})
+
+    def append_delta(self, text):
+        if not isinstance(text, str) or self.error:
+            return
+        self.text_bytes += len(text.encode('utf-8', 'replace'))
+        if self.text_bytes > MAX_ANSWER_BYTES or len(self.text_parts) >= 8192:
+            self.fail()
+        elif text:
+            self.text_parts.append(text)
 
     def add_source(self, data: dict) -> None:
         source = data.get('source') or {}
@@ -53,7 +105,7 @@ class WidgetTurn:
         for record in records:
             nested = record.get('data') if isinstance(record.get('data'), dict) else {}
             url = record.get('source_url') or nested.get('source_url') or record.get('url') or record.get('source')
-            if not isinstance(url, str) or len(self.sources) >= 8:
+            if not safe_http_url(url) or not text_is_approved(url) or len(self.sources) >= 8:
                 continue
             try:
                 parts = urlsplit(url)
@@ -62,52 +114,62 @@ class WidgetTurn:
             except ValueError:
                 continue
             title = record.get('source_name') or nested.get('source_name') or record.get('name') or source.get('name') or parts.hostname
-            self.sources[url] = str(title)
+            canonical = quote(url, safe=":/?#[]@!$&'()*+,;=%~_-.")
+            self.sources[canonical] = title if isinstance(title, str) and text_is_approved(title) else parts.hostname
 
     def handle_event(self, event: dict) -> None:
-        if self.revoked:
+        if self.revoked or self.error:
             return
         event_type = event.get('type')
         data = event.get('data') or {}
         if not isinstance(data, dict):
             return
 
-        if event_type == 'source':
-            self.add_source(data)
-            if self.final_text is not None:
-                self.queue.put_nowait({'widget_final': {'content': self.content}})
-            return
-
         if event_type == 'response:completion':
             data_type = data.get('type')
             if data_type == 'response.output_text.delta' and isinstance(data.get('delta'), str):
-                self.text_parts.append(data['delta'])
+                self.append_delta(data['delta'])
             elif data_type == 'response.output_item.added':
                 item = data.get('item') or {}
-                if item.get('type') == 'function_call':
-                    self.queue.put_nowait({'widget_status': {'state': 'tool', 'name': item.get('name') or ''}})
+                if isinstance(item, dict) and item.get('type') == 'function_call' and not self.queue.full():
+                    self.queue.put_nowait({'widget_status': {'state': 'tool'}})
             return
 
         if event_type == 'chat:message:error' or (event_type == 'chat:completion' and data.get('error')):
             from open_webui.utils.widget_security.budgets import LIMIT_MESSAGE
 
             error = data.get('error')
-            self.error = (error.get('content') if isinstance(error, dict) else str(error)) or 'error'
-            message = LIMIT_MESSAGE if self.error == LIMIT_MESSAGE else WIDGET_ERROR_MESSAGE
-            self.queue.put_nowait({'widget_error': {'message': message}})
+            detail = error.get('content') if isinstance(error, dict) else error
+            self.fail(LIMIT_MESSAGE if detail == LIMIT_MESSAGE else WIDGET_ERROR_MESSAGE)
             return
 
         if event_type == 'chat:completion':
-            for source in data.get('sources') or []:
-                if isinstance(source, dict):
-                    self.add_source(source)
-            if data.get('usage'):
-                self.usage = data['usage']
+            if isinstance(usage := data.get('usage'), dict):
+                self.usage = {key: usage[key] for key in ('prompt_tokens', 'completion_tokens', 'total_tokens')
+                              if type(usage.get(key)) is int and usage[key] >= 0}
             if data.get('done'):
-                self.final_text = get_output_text(data.get('output')) or ''.join(self.text_parts)
-                if self.content:
-                    self.queue.put_nowait({'choices': [{'delta': {'content': self.content}}]})
-                self.queue.put_nowait({'widget_final': {'content': self.content}})
+                self.capture_output(data.get('output'))
+
+    def capture_output(self, output):
+        if not isinstance(output, list):
+            return
+        parts = []
+        size = 0
+        for item in output:
+            if not isinstance(item, dict) or item.get('type') != 'message' or item.get('role', 'assistant') != 'assistant':
+                continue
+            for part in item.get('content') or []:
+                if isinstance(part, dict) and part.get('type') in {None, 'text', 'output_text'}:
+                    text = part.get('text')
+                    if not isinstance(text, str):
+                        continue
+                    size += len(text.encode('utf-8', 'replace'))
+                    if size > MAX_ANSWER_BYTES or len(parts) >= 8192:
+                        self.fail()
+                        return
+                    parts.append(text)
+        if parts:
+            self.final_text = ''.join(parts)
 
 
 def register_widget_turn(message_id: str) -> WidgetTurn:
@@ -130,8 +192,7 @@ def cancel_session_turns(session_id: str):
             continue
         turn.revoked = True
         turn.allow_apps = False
-        while not turn.queue.empty():
-            turn.queue.get_nowait()
+        turn.fail()
         if turn.task and turn.task is not asyncio.current_task():
             turn.task.cancel()
 

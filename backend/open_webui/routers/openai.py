@@ -1654,9 +1654,11 @@ async def generate_chat_completion(
 
     from open_webui.utils.widget_security.budgets import meter_stream, reported_usage, reserve_chat, settle
     from open_webui.utils.widget_security.connections import connect, effect_context
+    from open_webui.utils.widget_security.delivery import WIDGET_ERROR_MESSAGE
     from open_webui.utils.widget_security.pipeline import Destination
 
     connect(effect_context.get(), Destination.PROVIDER)
+    widget_request = effect_context.get() is not None
     budget_ticket = await reserve_chat(
         payload, 'responses' if is_responses else 'openai',
         external_tokens=getattr(request.state, 'widget_rag_tokens', 0),
@@ -1683,6 +1685,9 @@ async def generate_chat_completion(
             timeout=get_client_timeout(stream=is_streaming_request),
             allow_redirects=budget_ticket is None,
         )
+
+        if widget_request and r.status >= 400:
+            return JSONResponse(status_code=r.status, content={'error': {'message': WIDGET_ERROR_MESSAGE}})
 
         # Check if response is SSE
         if 'text/event-stream' in r.headers.get('Content-Type', ''):
@@ -1738,6 +1743,8 @@ async def generate_chat_completion(
             try:
                 response = await r.json(loads=JSONCodec.loads)
             except Exception as e:
+                if widget_request:
+                    return JSONResponse(status_code=502, content={'error': {'message': WIDGET_ERROR_MESSAGE}})
                 log.error(e)
                 response = await r.text()
 
@@ -1766,6 +1773,8 @@ async def generate_chat_completion(
 
             return response
     except Exception as e:
+        if widget_request:
+            raise HTTPException(502, WIDGET_ERROR_MESSAGE) from None
         log.exception(e)
 
         raise HTTPException(

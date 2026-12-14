@@ -38,7 +38,12 @@ export function renderMarkdown(text) {
 	});
 	fragment.querySelectorAll('a').forEach((link) => {
 		const href = link.getAttribute('href') || '';
-		if (!/^https?:\/\//i.test(href)) {
+		try {
+			const url = new URL(href);
+			if (!/^https?:\/\//i.test(href) || /[\s\\<>\u0000-\u001f\u007f]/.test(href) ||
+				url.username || url.password || !url.hostname)
+				throw new Error('Unsupported link');
+		} catch {
 			link.removeAttribute('href');
 			return;
 		}

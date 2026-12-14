@@ -1266,6 +1266,11 @@ async def publish_model_provider_request_failed(
     api_key: str | None = None,
     upstream_error: Any = None,
 ) -> None:
+    from open_webui.utils.widget_security.connections import effect_context
+
+    if effect_context.get() is not None or getattr(getattr(request_or_app, 'state', None), 'public_widget_request', False):
+        # Only the widget's fixed failure and minimal audit record may leave this turn.
+        return
     error = upstream_error.get('error') if isinstance(upstream_error, dict) else upstream_error
     error_code = None
     if isinstance(error, dict):

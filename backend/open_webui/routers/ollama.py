@@ -106,7 +106,10 @@ async def send_request(
     budget_ticket=None,
 ):
     from open_webui.utils.widget_security.budgets import meter_stream, reported_usage, settle
+    from open_webui.utils.widget_security.connections import effect_context
+    from open_webui.utils.widget_security.delivery import WIDGET_ERROR_MESSAGE
 
+    widget_request = effect_context.get() is not None
     r = None
     streaming = False
     try:
@@ -126,6 +129,8 @@ async def send_request(
         )
 
         if not r.ok:
+            if widget_request:
+                raise HTTPException(status_code=r.status, detail=WIDGET_ERROR_MESSAGE)
             retry_headers = {k: v for k, v in r.headers.items() if k.lower() in ('retry-after', 'retry-after-ms')}
             try:
                 res = await r.json(loads=JSONCodec.loads)
@@ -182,6 +187,8 @@ async def send_request(
     except HTTPException:
         raise
     except Exception as e:
+        if widget_request:
+            raise HTTPException(502, WIDGET_ERROR_MESSAGE) from None
         raise HTTPException(
             status_code=r.status if r else 500,
             detail=f'Ollama: {e}' if str(e) else ERROR_MESSAGES.SERVER_CONNECTION_ERROR,

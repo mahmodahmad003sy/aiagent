@@ -40,7 +40,8 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         definitions('backend/open_webui/models/chat_widgets.py',
                     {'ChatWidget', 'ChatWidgetSession', 'ChatWidgetMessage', 'ChatWidgetMessageModel'},
                     self.ns)
-        self.widget = SimpleNamespace(id='widget')
+        self.widget = SimpleNamespace(id='widget', mcp_enabled=False, mcp_apps_enabled=False)
+        self.ns['WIDGET_ERROR_MESSAGE'] = 'The assistant could not respond. Please try again.'
         self.session = SimpleNamespace(id='session', visitor_id='visitor')
         async def resolve_session(request, widget, owner, session_id, visitor_id, db, **kwargs):
             return (self.session, None) if visitor_id == self.session.visitor_id else (None, 'visitor_mismatch')
@@ -50,6 +51,7 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
                        ChatWidgetSessions=SimpleNamespace(get_session_by_id_and_widget_id=AsyncMock(return_value=self.session)))
         definitions('backend/open_webui/routers/widgets.py',
                     {'PublicWidgetSessionResumeForm', 'PublicWidgetFeedbackForm',
+                     '_approved_feedback', '_approved_widget_message',
                      'save_public_widget_feedback', 'get_widget_feedback'}, self.ns)
         self.engine = create_async_engine('sqlite+aiosqlite:///:memory:')
         async with self.engine.begin() as conn:

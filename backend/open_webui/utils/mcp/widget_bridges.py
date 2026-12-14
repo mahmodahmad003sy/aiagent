@@ -24,7 +24,7 @@ def is_app_bridge(tool):
                for value in (tool.name, title))
 
 
-def register_result(result, tool_id, session_id, turn, *, review=None):
+def register_result(result, tool_id, session_id, turn, *, review=None, context=None):
     from starlette.responses import HTMLResponse
     if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], HTMLResponse):
         result = result[0]
@@ -48,6 +48,13 @@ def register_result(result, tool_id, session_id, turn, *, review=None):
 
         if not approved_markup(review, 'bridge', html):
             return 'This widget app needs a new review.'
+    try:
+        if context is not None:
+            from open_webui.utils.widget_security.delivery import approve_app_data
+
+            approve_app_data(context, {'toolInput': config.get('toolInput', {}), 'toolResult': config.get('toolResult', {})})
+    except Exception:
+        return 'The widget app could not share its data.'
     now = time.monotonic()
     for key, value in list(_apps.items()):
         if value['expires'] < now:
@@ -57,9 +64,14 @@ def register_result(result, tool_id, session_id, turn, *, review=None):
     app_id = secrets.token_urlsafe(32)
     _apps[app_id] = dict(tool_id=tool_id, session_id=session_id, expires=now + TTL,
                          turn_id=getattr(turn, 'message_id', None), requests=set())
-    turn.queue.put_nowait({'widget_bridge_app': {'id': app_id, 'html': html,
-        'csp': ((config.get('hostCapabilities') or {}).get('sandbox') or {}).get('csp', {}),
-        'toolInput': config.get('toolInput', {}), 'toolResult': config.get('toolResult', {})}})
+    from asyncio import QueueFull
+
+    try:
+        turn.queue.put_nowait({'widget_bridge_app': {'id': app_id, 'html': html,
+            'toolInput': config.get('toolInput', {}), 'toolResult': config.get('toolResult', {})}})
+    except QueueFull:
+        _apps.pop(app_id, None)
+        return 'The widget app could not be opened.'
     return 'The interactive MCP app is displayed in the widget.'
 
 
@@ -154,7 +166,7 @@ def wrap_bridge(function, request, tool_id, message_id, *, schema=None):
                             if isinstance(html, str):
                                 app_results.append(register_result(
                                     HTMLResponse(html), tool_id, request.state.widget_session_id,
-                                    get_widget_turn(message_id), review=review))
+                                    get_widget_turn(message_id), review=review, context=context))
                     # Do not forward wrapper HTML (or its owner RPC token) to
                     # the normal emitter, chat history, or model context.
                     return
@@ -166,7 +178,7 @@ def wrap_bridge(function, request, tool_id, message_id, *, schema=None):
         if app_results:
             return '\n'.join(dict.fromkeys(app_results))
         return register_result(result, tool_id, request.state.widget_session_id,
-                               get_widget_turn(message_id), review=review)
+                               get_widget_turn(message_id), review=review, context=context)
 
     return call
 

@@ -35,6 +35,7 @@ class Reason(StrEnum):
     ACTION_NOT_APPROVED = 'action_not_approved'
     CONFIRMATION_REQUIRED = 'confirmation_required'
     DESTINATION_NOT_APPROVED = 'destination_not_approved'
+    CONTENT_NOT_APPROVED = 'content_not_approved'
 
 
 class Destination(StrEnum):
@@ -61,6 +62,7 @@ class Attributes:
     action_approved: bool | None = None
     confirmation_required: bool = False
     confirmed: bool = False
+    content_approved: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +120,8 @@ def evaluate(context: WidgetContext | None, operation: Operation | str, resource
     allowed = context.policy.allowed_operations
     if operation in RESTRICTABLE_OPERATIONS and allowed is not None and operation not in allowed:
         return decision(Outcome.DENY, Reason.POLICY_RESTRICTED)
+    if attributes.content_approved is False:
+        return decision(Outcome.DENY, Reason.CONTENT_NOT_APPROVED)
     if operation is Operation.CONNECT and attributes.destination_approved is False:
         return decision(Outcome.DENY, Reason.DESTINATION_NOT_APPROVED)
     if operation in {Operation.EXECUTE, Operation.READ_RESOURCE} and attributes.action_approved is False:

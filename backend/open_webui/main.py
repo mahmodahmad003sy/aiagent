@@ -1747,6 +1747,15 @@ async def chat_completion(
                     pass
                 raise  # re-raise to ensure proper task cancellation handling
             except Exception as e:
+                if metadata.get('widget_session_id'):
+                    from open_webui.utils.widget_security.budgets import BudgetExceeded, LIMIT_MESSAGE
+                    from open_webui.utils.widget_security.delivery import WIDGET_ERROR_MESSAGE
+
+                    if isinstance(e, BudgetExceeded):
+                        error_detail = LIMIT_MESSAGE
+                        raise
+                    error_detail = WIDGET_ERROR_MESSAGE
+                    raise HTTPException(502, error_detail) from None
                 error_detail = e.detail if isinstance(e, HTTPException) else str(e)
                 if not (metadata.get('session_id') and metadata.get('chat_id')):
                     raise

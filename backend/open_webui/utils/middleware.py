@@ -2968,7 +2968,14 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     if file_context_enabled:
         try:
             form_data, flags = await chat_completion_files_handler(request, form_data, extra_params, user)
-            sources.extend(flags.get('sources', []))
+            file_sources = flags.get('sources', [])
+            sources.extend(file_sources)
+            if widget_context is not None:
+                from open_webui.utils.widget_stream import get_widget_turn
+
+                if turn := get_widget_turn(metadata.get('message_id')):
+                    for source in file_sources:
+                        turn.add_source(source)
         except Exception as e:
             log.exception(e)
 
@@ -4563,6 +4570,8 @@ async def streaming_chat_response_handler(response, ctx):
 
             async def save_current_response_stream():
                 nonlocal stream_size, snapshot_size
+                if metadata.get('widget_session_id'):
+                    return
                 stream_size = snapshot_size = await save_response_stream(
                     request.app.state.redis,
                     response_stream_task_id,
@@ -4824,7 +4833,8 @@ async def streaming_chat_response_handler(response, ctx):
                                 )
 
                             if data:
-                                if 'event' in data and not getattr(request.state, 'direct', False):
+                                if ('event' in data and not metadata.get('widget_session_id')
+                                        and not getattr(request.state, 'direct', False)):
                                     await event_emitter(data.get('event', {}))
 
                                 if 'selected_model_id' in data:

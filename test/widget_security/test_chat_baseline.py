@@ -4,11 +4,13 @@ import asyncio
 import copy
 import faulthandler
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from uuid import uuid4
 from contextlib import ExitStack
@@ -36,8 +38,9 @@ class ChatBaseline(unittest.TestCase):
                        HF_HOME=str(data / 'hf'), HOME=scratch, USERPROFILE=scratch, PYTHONUTF8='1',
                        PYTHONPATH=str(ROOT / 'backend'), WEBUI_SECRET_KEY='synthetic-stage-one-fixture-signing-key',
                        USE_SLIM_DOCKER='true', ENABLE_DB_MIGRATIONS='false',
+                       OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1',
                        OLLAMA_BASE_URL='http://fixture.invalid', ANONYMIZED_TELEMETRY='false', DO_NOT_TRACK='1')
-            subprocess.run([sys.executable, '-u', __file__, '--fixture'], env=env, cwd=scratch, check=True, timeout=300)
+            subprocess.run([sys.executable, '-u', __file__, '--fixture'], env=env, cwd=scratch, check=True, timeout=540)
 
 
 async def run_fixture():
@@ -53,13 +56,14 @@ async def run_fixture():
     from httpx import ASGITransport, AsyncClient
     from open_webui.internal.db import Base, engine, async_engine
     from open_webui.models.auths import Auths
-    from open_webui.models.chat_widgets import ChatWidgetForm, ChatWidgetUpdateForm
-    from open_webui.routers import ollama, openai, widget_crawl, widgets
+    from open_webui.models.chat_widgets import ChatWidgetForm, ChatWidgetMessageForm, ChatWidgetUpdateForm
+    from open_webui.routers import chats, ollama, openai, widget_crawl, widgets
     from open_webui.socket import main as sockets
     from open_webui.utils import chat, middleware
     from open_webui.utils.auth import get_password_hash
     from open_webui.utils.mcp import widget_apps
     from open_webui.utils.widget_security import budgets
+    from open_webui.utils.widget_security.delivery import BLOCKED_REPLY, WIDGET_ERROR_MESSAGE
 
     check = unittest.TestCase()
     model = {'id': MODEL, 'name': MODEL, 'owned_by': 'openai'}
@@ -82,6 +86,15 @@ async def run_fixture():
     model_calls, searches, tool_calls, discoveries = [], [], [], []
     paused_turn = asyncio.get_running_loop().create_future()
     release_model = asyncio.Event()
+    first_fragment = asyncio.Event()
+    release_fragment = asyncio.Event()
+    error_started = asyncio.get_running_loop().create_future()
+    release_error = asyncio.Event()
+    approved_started = asyncio.get_running_loop().create_future()
+    blocked_marker = 'fixture-stage-six-blocked-value'
+    reasoning_marker = 'fixture-stage-six-reasoning-value'
+    provider_marker = 'fixture-stage-six-provider-error'
+    approved_markdown = '## Prices\n\n| Product | Price |\n| --- | --- |\n| Book | 25 |'
 
     def request(path='/api/v1/widgets/public/chat'):
         return Request({'type': 'http', 'method': 'POST', 'scheme': 'http', 'server': ('test.invalid', 80),
@@ -135,7 +148,26 @@ async def run_fixture():
             delta = {'content': 'Fixture answer ' + marker}
 
         async def chunks():
-            yield 'data: ' + json.dumps({'choices': [{'index': 0, 'delta': delta}]}) + '\n\n'
+            def sse_data(value):
+                return 'data: ' + json.dumps(value) + '\n\n'
+
+            if 's06-split-answer' in content:
+                yield sse_data({'choices': [{'index': 0, 'delta': {'content': 'My pass',
+                                                                  'reasoning_content': reasoning_marker}}]})
+                first_fragment.set()
+                await asyncio.wait_for(release_fragment.wait(), 10)
+                delta_value = {'content': 'word is ' + blocked_marker}
+            elif 's06-approved-markdown' in content:
+                if not approved_started.done():
+                    approved_started.set_result(time.monotonic())
+                delta_value = {'content': approved_markdown}
+            else:
+                delta_value = delta
+            yield sse_data({'choices': [{'index': 0, 'delta': delta_value}]})
+            if 's06-provider-error' in content:
+                error_started.set_result(asyncio.current_task())
+                await asyncio.wait_for(release_error.wait(), 10)
+                yield sse_data({'error': {'message': provider_marker, 'code': provider_marker}})
             yield 'data: {"choices":[],"usage":{"total_tokens":120}}\n\n'
             yield 'data: [DONE]\n\n'
 
@@ -271,6 +303,128 @@ async def run_fixture():
         check.assertEqual(len(model_calls), calls_before)
         check.assertNotIn('synthetic-private-value', str(rejection.exception.detail))
 
+        # Stage 06 checks the sinks as well as the final visitor response.
+        with ExitStack() as stage:
+            blocked_write = stage.enter_context(patch.object(widgets.ChatWidgetMessages, 'insert_new_message',
+                                                              wraps=widgets.ChatWidgetMessages.insert_new_message))
+            blocked_title = stage.enter_context(patch.object(widgets, '_ensure_session_chat',
+                                                              wraps=widgets._ensure_session_chat))
+            blocked_owner = stage.enter_context(patch.object(main.Chats, 'insert_chat_turn',
+                                                              wraps=main.Chats.insert_chat_turn))
+            emitted_before = socket.await_count
+            with check.assertRaises(HTTPException):
+                await post(restored, 'My password is synthetic-first-write-marker', 'visitor-first-write')
+            for sink in (blocked_write, blocked_title, blocked_owner):
+                sink.assert_not_awaited()
+            check.assertEqual(socket.await_count, emitted_before)
+
+        async def verify_views(w, sid, visitor, capability, expected):
+            held = await widgets.ChatWidgetSessions.get_session_by_id_and_widget_id(sid, w.id)
+            owner_chat = await main.Chats.get_chat_by_id_and_user_id(held.chat_id, first.id)
+            owner_rows = await main.Chats.get_messages_map_by_chat_id(held.chat_id)
+            rows = await widgets.ChatWidgetMessages.get_messages_by_session_id_and_widget_id(sid, w.id)
+            restoration = await resume(w, sid, visitor, capability)
+            reply = [row for row in rows if row.role == 'assistant'][-1]
+            check.assertEqual(reply.content, expected)
+            check.assertEqual(restoration.messages[-1].content, expected)
+            check.assertEqual(owner_rows[held.chat_last_message_id]['content'], expected)
+            exposed = repr((owner_chat, owner_rows, rows, restoration, socket.await_args_list))
+            for marker in (blocked_marker, reasoning_marker, provider_marker):
+                check.assertNotIn(marker, exposed)
+            return held, owner_chat
+
+        captured = []
+        class Capture(logging.Handler):
+            def emit(self, record):
+                captured.append(self.format(record))
+
+        log_sink = Capture()
+        with ExitStack() as stage:
+            for name in ('open_webui.utils.middleware', 'open_webui.events', 'open_webui.main'):
+                logger = logging.getLogger(name)
+                logger.addHandler(log_sink)
+                stage.callback(logger.removeHandler, log_sink)
+            cache = stage.enter_context(patch.object(middleware, 'save_response_stream', new_callable=AsyncMock))
+            reconcile = stage.enter_context(patch.object(budgets.ledger, 'reconcile', wraps=budgets.ledger.reconcile))
+            widget_save = stage.enter_context(patch.object(widgets, '_save_assistant_message',
+                                                          wraps=widgets._save_assistant_message))
+            owner_save = stage.enter_context(patch.object(main.Chats, 'upsert_message_to_chat_by_id_and_message_id',
+                                                         wraps=main.Chats.upsert_message_to_chat_by_id_and_message_id))
+            stage.enter_context(patch.object(widgets, 'PUBLIC_WIDGET_STREAM_KEEPALIVE', .03))
+            blocked = await post(restored, 's06-split-answer', 'visitor-s06-stream', stream=True)
+            initial = json.loads((await anext(blocked.body_iterator))[6:])['widget']
+            await asyncio.wait_for(first_fragment.wait(), 10)
+            check.assertEqual(await anext(blocked.body_iterator), ': ping\n\n')
+            widget_save.assert_not_awaited()
+            owner_save.assert_not_awaited()
+            release_fragment.set()
+            events = await sse(blocked)
+            check.assertIn({'widget_final': {'content': BLOCKED_REPLY}}, events)
+            check.assertNotIn('My pass', repr(events))
+            await verify_views(restored, initial['session_id'], 'visitor-s06-stream', initial['session_capability'], BLOCKED_REPLY)
+            blocked_json = await post(restored, 's06-split-answer', 'visitor-s06-json')
+            await verify_views(restored, blocked_json.session_id, 'visitor-s06-json',
+                               blocked_json.session_capability, BLOCKED_REPLY)
+
+            marked = await post(knowledge, 's06-approved-markdown', 'visitor-s06-markdown', stream=True)
+            initial = json.loads((await anext(marked.body_iterator))[6:])['widget']
+            accepted = None
+            async for chunk in marked.body_iterator:
+                if chunk.startswith('data: ') and not chunk.startswith('data: [DONE]'):
+                    event_data = json.loads(chunk[6:])
+                    if accepted is None and (final := event_data.get('widget_final')):
+                        accepted = final['content']
+                        elapsed_ms = (time.monotonic() - approved_started.result()) * 1_000
+                        print(f'S06 first approved text after provider began streaming: {elapsed_ms:.1f} ms')
+            expected = f'{approved_markdown}\n\n**Source links**\n- [Fixture guide](<{SOURCE_URL}>)'
+            check.assertEqual(accepted, expected)
+            await verify_views(knowledge, initial['session_id'], 'visitor-s06-markdown', initial['session_capability'], expected)
+            approved_json = await post(knowledge, 's06-approved-markdown', 'visitor-s06-markdown-json')
+            check.assertEqual(approved_json.content, expected)
+            await verify_views(knowledge, approved_json.session_id, 'visitor-s06-markdown-json',
+                               approved_json.session_capability, expected)
+
+            failed = await post(restored, 's06-provider-error', 'visitor-s06-error', stream=True)
+            initial = json.loads((await anext(failed.body_iterator))[6:])['widget']
+            error_task = await asyncio.wait_for(error_started, 10)
+            await failed.body_iterator.aclose()
+            before_error = reconcile.await_count
+            release_error.set()
+            await asyncio.wait_for(error_task, 10)
+            await verify_views(restored, initial['session_id'], 'visitor-s06-error', initial['session_capability'],
+                               WIDGET_ERROR_MESSAGE)
+            check.assertEqual(reconcile.await_count - before_error, 1)
+            cache.assert_not_awaited()
+            for writes in (widget_save.await_args_list, owner_save.await_args_list):
+                check.assertEqual(len(writes), 5)
+                for marker in (blocked_marker, reasoning_marker, provider_marker):
+                    check.assertNotIn(marker, repr(writes))
+            check.assertNotIn(provider_marker, repr(captured))
+
+        legacy = await post(restored, 'legacy fixture', 'visitor-s06-legacy')
+        legacy_session = await widgets.ChatWidgetSessions.get_session_by_id_and_widget_id(legacy.session_id, restored.id)
+        await widgets.ChatWidgetMessages.insert_new_message(legacy.session_id, restored.id, ChatWidgetMessageForm(
+            role='assistant', content='My password is ' + blocked_marker, model_id=MODEL,
+        ))
+        await main.Chats.upsert_message_to_chat_by_id_and_message_id(legacy_session.chat_id,
+            legacy_session.chat_last_message_id, {'content': 'My password is ' + blocked_marker,
+                                                   'output': [{'type': 'reasoning', 'text': reasoning_marker}]})
+        old_chat = await main.Chats.get_chat_by_id(legacy_session.chat_id)
+        owner_view = await chats.shared_chat_response(old_chat, first)
+        check.assertNotIn(blocked_marker, repr(owner_view))
+        check.assertNotIn(reasoning_marker, repr(owner_view))
+        socket_start = socket.await_count
+        await post(restored, 'continue legacy fixture', 'visitor-s06-legacy', legacy.session_id,
+                   capability=legacy.session_capability)
+        new_socket_events = repr(socket.await_args_list[socket_start:])
+        check.assertNotIn(blocked_marker, new_socket_events)
+        check.assertNotIn(reasoning_marker, new_socket_events)
+        await main.Chats.delete_chat_by_id_and_user_id(legacy_session.chat_id, first.id)
+        rebuilt = await post(restored, 'rebuild fixture', 'visitor-s06-legacy', legacy.session_id,
+                             capability=legacy.session_capability)
+        await verify_views(restored, rebuilt.session_id, 'visitor-s06-legacy', rebuilt.session_capability, rebuilt.content)
+        check.assertNotIn(blocked_marker, repr(model_calls[-1]))
+
         # S03-03: exercise navigation and expiry against the database-backed session.
         navigation = await post(restored, 'fixture-navigation', 'visitor-navigation')
         sid, capability = navigation.session_id, navigation.session_capability
@@ -366,7 +520,7 @@ async def run_fixture():
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['--fixture']:
-        faulthandler.dump_traceback_later(240)
+        faulthandler.dump_traceback_later(450)
         with patch('dotenv.find_dotenv', return_value=''), patch('dotenv.load_dotenv', return_value=False):
             asyncio.run(run_fixture())
         faulthandler.cancel_dump_traceback_later()

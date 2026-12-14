@@ -29,6 +29,10 @@ def authorize(context: WidgetContext | None, operation: Operation, resource_id: 
     decision = decide(context, operation, resource_id, destination, attributes)
     if decision.outcome is Outcome.LIMIT:
         raise HTTPException(413, 'Widget request exceeds its policy limit')
+    if decision.reason is Reason.CONTENT_NOT_APPROVED and operation is Operation.ACCEPT_MESSAGE:
+        from open_webui.utils.widget_security.identity import PRIVATE_SIGN_IN_REQUIRED
+
+        raise HTTPException(422, PRIVATE_SIGN_IN_REQUIRED)
     if decision.outcome is not Outcome.ALLOW:
         raise HTTPException(403, 'Widget policy denied the operation')
     return decision
