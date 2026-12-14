@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sys
+import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -23,6 +24,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import HTMLResponse, Response
 
 BACKEND = Path(__file__).resolve().parents[2] / 'backend/open_webui'
+sys.path.insert(0, str(BACKEND.parent))
+
+from open_webui.utils.widget_security.context import Actor
+from open_webui.utils.widget_security.http import WidgetRoute, authorize, bind_context, record_effect
+from open_webui.utils.widget_security.pipeline import Destination, Reason
+from open_webui.utils.widget_security.policy import Operation
+
 APP_URI = 'ui://fixture/sign-in'
 
 
@@ -81,11 +89,13 @@ class AppEffects(unittest.IsolatedAsyncioTestCase):
         self.apps = private_module('widget_apps')
         self.bridges = private_module('widget_bridges')
         self.session = SimpleNamespace(id='session-a', visitor_id='visitor-a', chat_id='owner-chat-a',
-                                       hidden_at=None, ended_at=None)
+                                       widget_id='widget-a', hidden_at=None, ended_at=None)
         self.owner = SimpleNamespace(model_dump=lambda: {'id': 'owner-a'})
-        self.widget = SimpleNamespace(id='widget-a', mcp_apps_enabled=True, mcp_app_tool_ids=['bridge-a'])
+        self.widget = SimpleNamespace(id='widget-a', user_id='owner-a', model_id='model-a', knowledge_id=None,
+                                      mcp_apps_enabled=True, mcp_app_tool_ids=['bridge-a'], security_policy=None,
+                                      security_policy_revision=0)
         self.turn = SimpleNamespace(allow_apps=True, queue=asyncio.Queue())
-        router = APIRouter()
+        router = APIRouter(route_class=WidgetRoute)
 
         async def fixture_db():
             return None

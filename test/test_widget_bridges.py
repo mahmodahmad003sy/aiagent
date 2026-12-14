@@ -91,19 +91,29 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_session_selection_and_method_authorization(self):
         import ast
         import sys
+        import time
         from unittest.mock import AsyncMock, patch
         from fastapi import APIRouter, Depends, HTTPException, Request
         from pydantic import BaseModel, ConfigDict, Field
         from sqlalchemy.ext.asyncio import AsyncSession
         from starlette.responses import Response
         from typing import Optional
+        sys.path.insert(0, str(path.parents[3]))
+        self.addCleanup(sys.path.remove, str(path.parents[3]))
+        from open_webui.utils.widget_security.context import Actor
+        from open_webui.utils.widget_security.http import authorize, bind_context, record_effect
+        from open_webui.utils.widget_security.pipeline import Destination, Reason
+        from open_webui.utils.widget_security.policy import Operation
         source = (path.parents[2] / 'routers/widgets.py').read_text()
         tree = ast.parse(source)
         tree.body = [node for node in tree.body if getattr(node, 'name', '') in {'WidgetAppCall', 'widget_bridge_call'}]
-        widget = SimpleNamespace(id='widget', mcp_apps_enabled=True, mcp_app_tool_ids=['bridge'])
+        widget = SimpleNamespace(id='widget', user_id='owner', model_id='model', knowledge_id=None,
+                                 mcp_apps_enabled=True, mcp_app_tool_ids=['bridge'], security_policy=None,
+                                 security_policy_revision=0)
         owner = SimpleNamespace(model_dump=lambda: {'id': 'owner'})
-        session = SimpleNamespace(id='session', chat_id='private-chat', ended_at=None, visitor_id='visitor', hidden_at=None)
-        authorize = AsyncMock()
+        session = SimpleNamespace(id='session', widget_id='widget', chat_id='private-chat', ended_at=None,
+                                  visitor_id='visitor', hidden_at=None)
+        authorize_bridge = AsyncMock()
         module = SimpleNamespace(Valves=lambda **kw: kw, _handle_app_request=AsyncMock(return_value={'result': {}}))
         ns = dict(locals(), asyncio=asyncio, router=APIRouter(), get_async_session=lambda: None,
                   _ensure_public_request_size=lambda r: None, PUBLIC_WIDGET_REQUEST_BODY_LIMIT=10000,
@@ -111,7 +121,7 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
                   _set_public_cors_headers=lambda *a: None, _set_owner_token=lambda *a: None,
                   ChatWidgetSessions=SimpleNamespace(get_session_by_id_and_widget_id=AsyncMock(return_value=session)),
                   is_hidden_past_grace=lambda value: False, _ensure_public_rate_limit=AsyncMock(),
-                  _ensure_app_bridge_access=authorize)
+                  _ensure_app_bridge_access=authorize_bridge)
         exec(compile(tree, '<widget endpoint>', 'exec'), ns)
         bridges._apps['capability'] = dict(session_id='session', tool_id='bridge', expires=float('inf'))
         body = dict(widget_id='widget', session_id='session', visitor_id='visitor',
@@ -124,7 +134,7 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
             return await ns['widget_bridge_call'](request, Response(), token=None, db=None)
         with patch.dict(sys.modules, mocks):
             self.assertEqual(await call(), {'result': {}})
-            authorize.assert_awaited_once()
+            authorize_bridge.assert_awaited_once()
             for key, value, code in [('visitor_id', 'intruder', 403), ('app_id', 'unknown', 409), ('name', 'admin/delete', 400)]:
                 previous = body[key]
                 body[key] = value

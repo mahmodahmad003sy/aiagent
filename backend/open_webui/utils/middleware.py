@@ -87,6 +87,9 @@ from open_webui.utils.access_control.files import get_owner_accessible_folder_fi
 from open_webui.utils.access_control.folders import has_folder_access
 from open_webui.utils.ask_user import stage_ask_user_tool_calls
 from open_webui.utils.chat import generate_chat_completion
+from open_webui.utils.widget_security.http import authorize, authorize_tool, completion_context
+from open_webui.utils.widget_security.pipeline import Destination
+from open_webui.utils.widget_security.policy import Operation
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.context_compaction import compact_messages_for_request
@@ -1116,6 +1119,7 @@ async def chat_completion_tools_handler(
                     allowed_params = spec.get('parameters', {}).get('properties', {}).keys()
                     tool_function_params = {k: v for k, v in tool_function_params.items() if k in allowed_params}
 
+                    authorize_tool(request, tool, tool_function_name)
                     if tool.get('direct', False):
                         tool_result = await event_caller(
                             {
@@ -1709,6 +1713,12 @@ async def chat_completion_files_handler(
 
     files = [item for item in (body.get('metadata', {}).get('files', None) or []) if item.get('type') != 'filesystem']
     if files:
+        context = completion_context(request)
+        if context is not None:
+            for item in files:
+                collection_id = item.get('id') if item.get('type') == 'collection' else None
+                authorize(context, Operation.READ_RESOURCE,
+                          collection_id if collection_id == context.knowledge_id else '', Destination.KNOWLEDGE)
         # Check if all files are in full context mode
         all_full_context = all(item.get('context') == 'full' for item in files)
 
@@ -2662,6 +2672,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 if tool_id.startswith('server:mcp:'):
                     try:
                         server_id = tool_id[len('server:mcp:') :]
+                        context = completion_context(request)
+                        if context is not None:
+                            authorize(context, Operation.CONNECT, tool_id, Destination.TOOL)
 
                         result = await connect_mcp_server(
                             request,
@@ -2701,6 +2714,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                                 tool_name = f'{tool_name[:55]}_{hashlib.sha256(tool_name.encode()).hexdigest()[:8]}'
 
                             mcp_tools_dict[tool_name] = {
+                                'tool_id': tool_id,
                                 'spec': {
                                     **tool_spec,
                                     'name': tool_name,
@@ -3057,7 +3071,7 @@ async def build_chat_response_context(request, form_data, user, model, metadata,
     }
 
 
-async def execute_tool_call(form_data, metadata, event_caller, tool_call):
+async def execute_tool_call(form_data, metadata, event_caller, tool_call, *, request=None):
     error = resolve_tool_call(tool_call, metadata.get('tools', {}))
     if error:
         return {}, error, None, None, False
@@ -3108,6 +3122,9 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call):
             )
         ):
             return params, 'Error: tool call was not approved.', tool, tool_type, direct_tool
+
+        if request is not None:
+            authorize_tool(request, tool, name)
 
         if direct_tool:
             if not event_caller:
@@ -3226,7 +3243,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
         }
         try:
             params, result, tool, tool_type, direct_tool = await execute_tool_call(
-                form_data, metadata, event_caller, tool_call
+                form_data, metadata, event_caller, tool_call, request=request
             )
             files, embeds = [], []
             if result is None and tool is None:
@@ -5712,14 +5729,14 @@ async def streaming_chat_response_handler(response, ctx):
                     for tool_call in response_tool_calls:
                         if tool_call.get('function', {}).get('name') != 'delegate_task':
                             tool_results[id(tool_call)] = await execute_tool_call(
-                                form_data, metadata, event_caller, tool_call
+                                form_data, metadata, event_caller, tool_call, request=request
                             )
                     tool_results.update(
                         zip(
                             [id(tool_call) for tool_call in delegate_calls],
                             await asyncio.gather(
                                 *(
-                                    execute_tool_call(form_data, metadata, event_caller, tool_call)
+                                    execute_tool_call(form_data, metadata, event_caller, tool_call, request=request)
                                     for tool_call in delegate_calls
                                 )
                             ),

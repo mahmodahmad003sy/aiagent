@@ -49,7 +49,7 @@ async def run_fixture():
     from starlette.responses import StreamingResponse
     import open_webui.main as main
     from open_webui.internal.db import Base, engine, async_engine
-    from open_webui.models.chat_widgets import ChatWidgetForm
+    from open_webui.models.chat_widgets import ChatWidgetForm, ChatWidgetUpdateForm
     from open_webui.routers import widget_crawl, widgets
     from open_webui.socket import main as sockets
     from open_webui.utils import chat, middleware
@@ -221,6 +221,16 @@ async def run_fixture():
         await asyncio.wait_for(turn_task, 10)
         replay = await resume(plain, first_event['widget']['session_id'], 'visitor-d')
         check.assertEqual([m.content for m in replay.messages], ['pause-fixture', 'Fixture answer plain'])
+
+        check.assertEqual((plain.security_policy, plain.security_policy_revision), (None, 0))
+        restriction = ChatWidgetUpdateForm(security_policy={'max_message_chars': 8, 'allowed_operations': ['accept_message', 'send_model']})
+        check.assertIsNone(await widgets.ChatWidgets.update_widget_by_id_and_user_id(plain.id, second.id, restriction))
+        updated = await widgets.ChatWidgets.update_widget_by_id_and_user_id(plain.id, first.id, restriction)
+        check.assertEqual((updated.security_policy.max_message_chars, updated.security_policy_revision), (8, 1))
+        restored = await widgets.ChatWidgets.update_widget_by_id_and_user_id(
+            plain.id, first.id, ChatWidgetUpdateForm(security_policy=None),
+        )
+        check.assertEqual((restored.security_policy, restored.security_policy_revision), (None, 2))
     await async_engine.dispose()
 
 

@@ -105,24 +105,12 @@ async def notify_tool_servers_session_end(
                     ssl=AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL,
                 ) as response:
                     if response.status == 200:
-                        data = await response.json(content_type=None)
-                        log.info(
-                            'widget.session.mcp_logout server=%s session=%s reason=%s ended=%s',
-                            server_id,
-                            session_id,
-                            reason,
-                            (data or {}).get('ended'),
-                        )
+                        log.info('Widget MCP logout acknowledged')
                     else:
                         # Servers without per-widget logins do not implement the endpoint.
-                        log.debug(
-                            'widget.session.mcp_logout_unsupported server=%s session=%s status=%s',
-                            server_id,
-                            session_id,
-                            response.status,
-                        )
-        except Exception as e:
-            log.warning('widget.session.mcp_logout_failed server=%s session=%s error=%s', server_id, session_id, e)
+                        log.debug('Widget MCP logout returned HTTP %d', response.status)
+        except Exception:
+            log.warning('Widget MCP logout failed')
 
 
 async def end_widget_session(
@@ -145,13 +133,11 @@ async def end_widget_session(
     from open_webui.utils.mcp.widget_apps import cancel_session
     cancel_session(session_id)
 
-    log.info('widget.session.end widget=%s session=%s reason=%s', widget.id, session_id, reason)
-
     async def cleanup():
         try:
             await redact_widget_session_secrets(chat_id, widget.user_id, session_id, widget.id)
-        except Exception as e:
-            log.warning('widget.secrets.redact_failed session=%s error=%s', session_id, e)
+        except Exception:
+            log.warning('Widget session redaction failed')
         if widget.mcp_enabled:
             await notify_tool_servers_session_end(request, widget, owner, session_id, reason)
 
@@ -167,7 +153,6 @@ async def hide_widget_session(request, widget: ChatWidgetModel, owner, session_i
     """
     hidden_at = int(time.time())
     await ChatWidgetSessions.set_hidden_at(session_id, hidden_at)
-    log.info('widget.session.hidden widget=%s session=%s grace=%ss', widget.id, session_id, PAGE_HIDE_GRACE_SECONDS)
 
     async def end_if_not_resumed():
         await asyncio.sleep(PAGE_HIDE_GRACE_SECONDS + 1)

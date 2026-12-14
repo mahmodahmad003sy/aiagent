@@ -20,12 +20,21 @@ class PendingApp:
     closed: bool = False
 
 
-async def submit(app_id, session_id, name, arguments):
+async def submit(app_id, session_id, name, arguments, *, context=None):
     pending = _apps.get(app_id)
     if not pending or pending.closed or pending.session_id != session_id:
         raise ValueError('This sign-in form has closed. Please try your request again.')
     if (name not in pending.allowed_tools and name != '__cancel__') or not isinstance(arguments, dict):
         raise ValueError('This action is not available in the sign-in form.')
+    if context is not None:
+        from open_webui.utils.widget_security.http import authorize
+        from open_webui.utils.widget_security.pipeline import Destination
+        from open_webui.utils.widget_security.policy import Operation
+
+        if name == '__cancel__':
+            authorize(context, Operation.END_SESSION, pending.session_id, Destination.WIDGET)
+        else:
+            authorize(context, Operation.EXECUTE, name, Destination.TOOL)
     if name == '__cancel__':
         # Mark closed immediately, including while the upstream login is in
         # flight. A successful late login must not resume a cancelled action.

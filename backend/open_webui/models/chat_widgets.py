@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from typing import Any, Literal, Optional
 
 from open_webui.internal.db import Base, get_async_db_context
+from open_webui.utils.widget_security.policy import PolicyOverride
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import JSON, BigInteger, Boolean, Column, ForeignKey, Index, Text, delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -184,6 +185,8 @@ class ChatWidget(Base):
     knowledge_id = Column(Text, nullable=True)
     session_idle_minutes = Column(BigInteger, nullable=False, default=DEFAULT_SESSION_IDLE_MINUTES)
     debug_logs = Column(Boolean, nullable=False, default=False)
+    security_policy = Column(JSON(none_as_null=True), nullable=True)
+    security_policy_revision = Column(BigInteger, nullable=False, default=0, server_default='0')
     created_at = Column(BigInteger, nullable=False, index=True)
     updated_at = Column(BigInteger, nullable=False, index=True)
 
@@ -263,6 +266,8 @@ class ChatWidgetModel(BaseModel):
     knowledge_id: Optional[str] = None
     session_idle_minutes: int = DEFAULT_SESSION_IDLE_MINUTES
     debug_logs: bool = False
+    security_policy: PolicyOverride | None = None
+    security_policy_revision: int = 0
     created_at: int
     updated_at: int
 
@@ -340,6 +345,7 @@ class ChatWidgetForm(BaseModel):
     # 0 keeps a widget chat open until the page is reloaded or closed.
     session_idle_minutes: int = Field(default=DEFAULT_SESSION_IDLE_MINUTES, ge=0, le=MAX_SESSION_IDLE_MINUTES)
     debug_logs: bool = False
+    security_policy: PolicyOverride | None = None
     model_config = ConfigDict(extra='forbid')
 
     @field_validator('allowed_domains')
@@ -367,6 +373,7 @@ class ChatWidgetUpdateForm(BaseModel):
     mcp_tool_ids: Optional[list[str]] = None
     session_idle_minutes: Optional[int] = Field(default=None, ge=0, le=MAX_SESSION_IDLE_MINUTES)
     debug_logs: Optional[bool] = None
+    security_policy: PolicyOverride | None = None
     model_config = ConfigDict(extra='forbid')
 
     @field_validator('allowed_domains')
@@ -417,7 +424,8 @@ class ChatWidgetTable:
                 token=generate_widget_token(),
                 created_at=now,
                 updated_at=now,
-                **form_data.model_dump(),
+                security_policy_revision=int(form_data.security_policy is not None),
+                **form_data.model_dump(mode='json'),
             )
             db.add(widget)
             await db.commit()
@@ -477,7 +485,10 @@ class ChatWidgetTable:
             if not widget:
                 return None
 
-            data = form_data.model_dump(exclude_unset=True)
+            data = form_data.model_dump(mode='json', exclude_unset=True)
+            if 'security_policy' in data:
+                # Increment in SQL so concurrent writers cannot publish distinct policies at the same revision.
+                widget.security_policy_revision = ChatWidget.security_policy_revision + 1
             for key, value in data.items():
                 setattr(widget, key, value)
             widget.updated_at = int(time.time())

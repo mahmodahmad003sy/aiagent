@@ -32,10 +32,14 @@ from open_webui.utils.widget_crawler import run_crawl
 from open_webui.utils.widget_crawl_vip import api_key
 from open_webui.utils.widget_knowledge_sync import run_extend, ensure_widget_knowledge, add_document_to_knowledge, remove_knowledge_file
 from open_webui.utils.widget_crawl_urls import FILE_TYPE_TO_CONTENT_TYPE
+from open_webui.utils.widget_security.context import Actor, build_context
+from open_webui.utils.widget_security.http import WidgetRoute, authorize, bind_context
+from open_webui.utils.widget_security.pipeline import Destination
+from open_webui.utils.widget_security.policy import Operation
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-router = APIRouter()
+router = APIRouter(route_class=WidgetRoute)
 
 JOB_ALREADY_RUNNING = 'A crawl or Extend Knowledge job is already running for this widget'
 LOCAL_UPLOAD_LIMIT = 20 * 1024 * 1024
@@ -61,6 +65,8 @@ async def upload_widget_knowledge(request: Request, widget_id: str, file: Upload
     name = (file.filename or '').replace('\\', '/').rsplit('/', 1)[-1]
     extension = PurePath(name).suffix.lower().lstrip('.')
     try:
+        context = bind_context(request, widget, Actor.OWNER, user=user)
+        authorize(context, Operation.INDEX, widget.id, Destination.KNOWLEDGE)
         if extension not in FILE_TYPE_TO_CONTENT_TYPE:
             raise HTTPException(400, detail='Supported files: PDF, DOCX, XLSX, CSV, TXT, PPTX')
         data = await file.read(LOCAL_UPLOAD_LIMIT + 1)
@@ -167,6 +173,29 @@ async def _ensure_url_allowed(url: str) -> None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='The website URL is invalid or not allowed')
 
 
+def _authorize_website(context, resource_id):
+    authorize(context, Operation.READ_RESOURCE, resource_id, Destination.WEBSITE)
+    authorize(context, Operation.CONNECT, resource_id, Destination.WEBSITE)
+
+
+async def _run_authorized_job(widget_id, run_id, user_id, trace_id, runner, cancel_event, *, extend=False):
+    run = await ChatWidgetCrawlRuns.get_run_by_id_and_widget_id(run_id, widget_id)
+    if run is None:
+        return
+    widget = await ChatWidgets.get_widget_by_id(widget_id)
+    user = await Users.get_user_by_id(user_id)
+    context = build_context(widget, Actor.JOB, user=user, job=run, trace_id=trace_id) if widget else None
+    try:
+        if extend:
+            authorize(context, Operation.INDEX, run.id, Destination.KNOWLEDGE)
+        _authorize_website(context, run.id)
+    except HTTPException:
+        finish = ChatWidgetCrawlRuns.finish_extend if extend else ChatWidgetCrawlRuns.finish_run
+        await finish(run.id, 'failed', {}, error='Widget policy denied the operation')
+        return
+    await runner(cancel_event)
+
+
 def _is_active(run: ChatWidgetCrawlRunModel) -> bool:
     return run.status in ACTIVE_STATUSES or run.extend_status in ACTIVE_STATUSES
 
@@ -197,12 +226,14 @@ async def get_crawl_state(
 
 @router.put('/{widget_id}/crawl/config', response_model=ChatWidgetCrawlConfigModel)
 async def save_crawl_config(
+    request: Request,
     widget_id: str,
     form_data: ChatWidgetCrawlSettings,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
     widget = await _get_owned_widget(widget_id, user, db)
+    _authorize_website(bind_context(request, widget, Actor.OWNER, user=user), widget.id)
     await _ensure_url_allowed(form_data.start_url)
     for url in form_data.extra_urls:
         await _ensure_url_allowed(url)
@@ -211,11 +242,14 @@ async def save_crawl_config(
 
 @router.post('/{widget_id}/crawl/runs', response_model=ChatWidgetCrawlRunModel)
 async def start_crawl(
+    request: Request,
     widget_id: str,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
     widget = await _get_owned_widget(widget_id, user, db)
+    context = bind_context(request, widget, Actor.OWNER, user=user)
+    _authorize_website(context, widget.id)
     config = await ChatWidgetCrawlConfigs.get_by_widget_id(widget.id, db=db)
     if not config:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Save the crawl settings first')
@@ -232,7 +266,9 @@ async def start_crawl(
 
         run = await ChatWidgetCrawlRuns.create_run(widget.id, user.id, config.settings, db=db)
         run_id = run.id
-        start_job(widget.id, run_id, 'crawl', lambda cancel_event: run_crawl(run_id, cancel_event))
+        start_job(widget.id, run_id, 'crawl', lambda cancel_event: _run_authorized_job(
+            widget.id, run_id, user.id, context.trace_id, lambda event: run_crawl(run_id, event), cancel_event,
+        ))
 
     return run
 
@@ -297,6 +333,9 @@ async def extend_widget_knowledge(
     widget = await _get_owned_widget(widget_id, user, db)
     run = await _get_owned_run(widget, run_id, db)
     await _ensure_latest_completed_run(widget, run, db)
+    context = bind_context(request, widget, Actor.OWNER, user=user)
+    authorize(context, Operation.INDEX, run.id, Destination.KNOWLEDGE)
+    _authorize_website(context, run.id)
 
     config = await ChatWidgetCrawlConfigs.get_by_widget_id(widget.id, db=db)
     if not config or config.settings.model_dump() != run.settings.model_dump():
@@ -316,7 +355,10 @@ async def extend_widget_knowledge(
             widget.id,
             run_id_value,
             'extend',
-            lambda cancel_event: run_extend(request, run_id_value, cancel_event),
+            lambda cancel_event: _run_authorized_job(
+                widget.id, run_id_value, user.id, context.trace_id,
+                lambda event: run_extend(request, run_id_value, event), cancel_event, extend=True,
+            ),
         )
 
     return started

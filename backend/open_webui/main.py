@@ -238,6 +238,8 @@ from open_webui.utils.auth import (
 from open_webui.utils.chat import (
     chat_completed as chat_completed_handler,
 )
+from open_webui.utils.widget_security.audit import install_log_filters
+from open_webui.utils.widget_security.http import authorize_completion
 from open_webui.utils.chat import (
     generate_chat_completion as chat_completion_handler,
 )
@@ -298,6 +300,7 @@ if SAFE_MODE:
     # Functions.deactivate_all_functions() is awaited in lifespan below
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
+install_log_filters(WEBUI_SECRET_KEY)
 log = logging.getLogger(__name__)
 
 
@@ -1177,6 +1180,7 @@ async def chat_completion(
     form_data: dict,
     user=Depends(get_verified_user),
 ):
+    authorize_completion(request, user, form_data.get('model'), initial=True)
     if not request.app.state.MODELS:
         await get_all_models(request, user=user)
 

@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 from aiocache import cached
 from fastapi import HTTPException, Request, status
+from open_webui.utils.widget_security.http import authorize_completion
 from open_webui.env import BYPASS_MODEL_ACCESS_CONTROL, GLOBAL_LOG_LEVEL
 from open_webui.functions import generate_function_chat_completion
 from open_webui.models.models import Models
@@ -192,6 +193,7 @@ async def generate_chat_completion(
     if model is None:
         raise Exception('Model not found')
 
+    authorize_completion(request, user, model_id)
     if getattr(request.state, 'direct', False) and model_id == getattr(request.state, 'model', {}).get('id'):
         return await generate_direct_chat_completion(request, form_data, user=user, models=models)
     else:

@@ -90,6 +90,9 @@ class SourcesTests(unittest.IsolatedAsyncioTestCase):
         widget = SimpleNamespace(id='widget', user_id='owner', knowledge_id='knowledge')
         ingest = AsyncMock(return_value=('file-id', 'embedded', None))
         self.ns.update(LOCAL_UPLOAD_LIMIT=20 * 1024 * 1024, JOB_ALREADY_RUNNING='Busy',
+            Actor=SimpleNamespace(OWNER='owner'), Operation=SimpleNamespace(INDEX='index'),
+            Destination=SimpleNamespace(KNOWLEDGE='knowledge'), bind_context=lambda *a, **k: None,
+            authorize=lambda *a: None,
             _get_owned_widget=AsyncMock(return_value=widget), Users=SimpleNamespace(get_user_by_id=AsyncMock(return_value=object())),
             ChatWidgets=SimpleNamespace(get_widget_by_id=AsyncMock(return_value=widget)),
             ChatWidgetCrawlRuns=SimpleNamespace(get_active_run=AsyncMock(return_value=None)),
