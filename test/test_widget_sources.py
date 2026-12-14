@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import io
+import sys
 import unittest
 from pathlib import Path, PurePath
 from types import SimpleNamespace
@@ -14,6 +15,9 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from starlette.responses import FileResponse
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'backend'))
+
+from open_webui.utils.widget_security.identity import canonical_origin, request_origin
 
 
 def load(path, names, ns):
@@ -76,7 +80,7 @@ class SourcesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(crawler.items[url]['found_on'], settings.start_url)
 
     def test_hosted_preview_and_external_domain_rules(self):
-        load('backend/open_webui/routers/widgets.py', {'_domain_from_value', '_request_domain', '_domain_matches', '_ensure_domain_allowed'}, self.ns)
+        load('backend/open_webui/routers/widgets.py', {'_domain_from_value', '_domain_matches', '_origin_allowed', '_ensure_domain_allowed'}, self.ns)
         widget = SimpleNamespace(allowed_domains=['customer.example'])
         def request(source):
             return Request({'type': 'http', 'scheme': 'http', 'server': ('localhost', 5173),

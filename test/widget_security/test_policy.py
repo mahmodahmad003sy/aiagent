@@ -24,32 +24,38 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         self.owner = SimpleNamespace(id='fixture-owner', role='user', model_dump=lambda: {'id': 'fixture-owner'})
         self.widget = SimpleNamespace(id='fixture-widget', user_id=self.owner.id, model_id='fixture-model',
                                       knowledge_id=None, security_policy=None, security_policy_revision=4,
-                                      mcp_apps_enabled=True, mcp_app_tool_ids=['fixture-tool'])
+                                      mcp_enabled=False, mcp_apps_enabled=True, mcp_app_tool_ids=['fixture-tool'])
         self.session = SimpleNamespace(id='synthetic-private-session', widget_id=self.widget.id, visitor_id='fixture-visitor',
                                        chat_id='fixture-chat', ended_at=None, hidden_at=None)
         self.model = AsyncMock()
         self.tool = AsyncMock(return_value={'result': 'fixture-read'})
         self.hide = AsyncMock()
         self.bridges = private_module('widget_bridges')
-        self.bridges._apps['fixture-app'] = dict(session_id=self.session.id, tool_id='fixture-tool', expires=float('inf'))
+        self.bridges._apps['fixture-app'] = dict(session_id=self.session.id, tool_id='fixture-tool', expires=float('inf'), requests=set())
+        self.request_number = 0
+        signer = patch('open_webui.utils.widget_security.identity._key', return_value=b'fixture-stage-three-key-material')
+        signer.start()
+        self.addCleanup(signer.stop)
         self.router = APIRouter(route_class=WidgetRoute)
         self.routes = definitions('routers/widgets.py', {
             'WidgetAppCall', 'widget_bridge_call', 'PublicWidgetChatForm', 'PublicWidgetChatResponse',
             'PublicWidgetSessionEndForm', 'create_public_widget_chat_message', 'end_public_widget_session',
+            '_await_app_request',
         }, router=self.router, get_async_session=lambda: None, status=status, field_validator=field_validator,
             Attributes=Attributes,
             PUBLIC_WIDGET_CHAT_MESSAGE_LIMIT=PLATFORM_MESSAGE_LIMIT, PUBLIC_WIDGET_REQUEST_BODY_LIMIT=65536,
             _ensure_public_request_size=lambda *args: None, _get_public_widget=self.resolve_widget,
             _get_public_widget_for_session_end=self.resolve_widget, _set_public_cors_headers=lambda *args: None,
             _ensure_public_rate_limit=AsyncMock(), _ensure_model_access=self.model,
-            _ensure_app_bridge_access=AsyncMock(), _set_owner_token=lambda *args: None,
-            is_hidden_past_grace=lambda value: False, hide_widget_session=self.hide,
+            _ensure_app_bridge_access=AsyncMock(), _resolve_public_session=AsyncMock(return_value=(self.session, None)),
+            current_widget_session=AsyncMock(return_value=self.widget), hide_widget_session=self.hide,
+            valid_session_capability=lambda *args: True, request_origin=lambda *args: 'http://fixture',
             ChatWidgetSessions=SimpleNamespace(get_session_by_id_and_widget_id=AsyncMock(return_value=self.session)))
         app = FastAPI()
         app.include_router(self.router, prefix='/api/v1/widgets')
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://fixture')
         self.addAsyncCleanup(self.client.aclose)
-        module = SimpleNamespace(Valves=lambda **kwargs: None, _handle_app_request=self.tool)
+        module = SimpleNamespace(Valves=lambda **kwargs: None, _handle_app_request=self.tool, WIDGET_SESSION_ISOLATED=True)
         self.modules = {
             'open_webui.utils.mcp.widget_bridges': self.bridges,
             'open_webui.utils.plugin': SimpleNamespace(get_tool_module_from_cache=AsyncMock(return_value=(module, None))),
@@ -62,10 +68,12 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         return self.widget, self.owner
 
     async def call_bridge(self):
+        self.request_number += 1
         with patch.dict('sys.modules', self.modules):
             return await self.client.post('/api/v1/widgets/public/bridge/call', json={
                 'widget_id': self.widget.id, 'session_id': self.session.id, 'visitor_id': self.session.visitor_id,
                 'app_id': 'fixture-app', 'name': 'tools/call', 'arguments': {'name': 'fixture_read'},
+                'request_id': str(self.request_number),
             })
 
     async def test_s02_01_model_and_app_share_policy(self):
@@ -76,7 +84,8 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         tool = {'tool_id': 'fixture-tool', 'callable': model_tool, 'type': 'local'}
         execute = definitions('utils/middleware.py', {'execute_tool_call'},
                               resolve_tool_call=lambda call, tools: None, JSONCodec=json,
-                              authorize_tool=authorize_tool, is_saved_chat_id=lambda chat_id: True,
+                              authorize_tool=authorize_tool, completion_context=lambda request: request.state.widget_security_context,
+                              is_saved_chat_id=lambda chat_id: True,
                               get_updated_tool_function=AsyncMock(return_value=model_tool))['execute_tool_call']
         for allowed in (['execute'], []):
             self.widget.security_policy = {'allowed_operations': allowed}
@@ -103,7 +112,7 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('client-claim', response.text)
         self.assertEqual((await self.client.post(url, json={'message': 'question', 'widget_id': 'other-widget'})).status_code, 401)
         self.widget.security_policy = {'max_message_chars': 3}
-        self.assertEqual((await self.client.post(url, json={'message': 'question'})).status_code, 413)
+        self.assertEqual((await self.client.post(url, json={'message': 'question', 'request_id': 'fixture-request'})).status_code, 413)
         self.model.assert_not_awaited()
         self.tool.assert_not_awaited()
 

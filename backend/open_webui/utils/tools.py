@@ -114,7 +114,9 @@ from open_webui.utils.headers import (
     normalize_bearer_token,
 )
 from open_webui.utils.json_codec import JSONCodec
-from open_webui.utils.mcp.client import MCPClient, OAuthTokenAuth
+from open_webui.utils.mcp.client import MCPClient, OAuthTokenAuth, WidgetConnectorAuth
+from open_webui.utils.widget_security.credentials import is_credential_tool
+from open_webui.utils.widget_security.identity import widget_connector_headers
 from open_webui.utils.misc import is_string_allowed
 from open_webui.utils.oauth import get_system_oauth_token
 from open_webui.utils.plugin import (
@@ -155,6 +157,9 @@ async def build_tool_server_headers(
     Returns (headers, cookies).
     """
     metadata = metadata or {}
+    widget_context = getattr(getattr(request, 'state', None), 'widget_security_context', None)
+    if widget_context is not None and widget_context.session_id:
+        return widget_connector_headers(connection, server_id, widget_context.session_id), {}
 
     auth_type = connection.get('auth_type', 'bearer')
     headers = {}
@@ -187,18 +192,13 @@ async def build_tool_server_headers(
         for key, value in (await get_custom_headers(connection_headers, user, metadata)).items():
             headers['Authorization' if key.lower() == 'authorization' else key] = value
 
-    # Chat widget turns all run as the widget owner. This header tells tool servers which
-    # widget conversation the call belongs to, so they can keep one login per visitor chat.
-    if metadata.get('widget_session_id'):
-        headers[WIDGET_SESSION_HEADER] = metadata['widget_session_id']
-
     # Scope the private host credential to one exact configured Odoo endpoint.
     # It authenticates identity headers; it is never an Odoo user password.
     odoo_url = os.getenv('ODOO_MCP_URL', '').rstrip('/')
     odoo_secret = os.getenv('ODOO_MCP_HOST_SECRET', '')
     if odoo_url and odoo_secret and connection.get('url', '').rstrip('/') == odoo_url:
         headers['X-Odoo-Host-Secret'] = odoo_secret
-        if user and not metadata.get('widget_session_id'):
+        if user:
             headers['X-OpenWebUI-User-Id'] = user.id
 
     # Add user info headers if enabled
@@ -241,27 +241,54 @@ async def connect_mcp_server(
         return None
 
     metadata = extra_params.get('__metadata__', {})
+    widget_context = getattr(request.state, 'widget_security_context', None)
+    if getattr(request.state, 'widget_session_id', None) and not (widget_context and widget_context.session_id):
+        return None
+
+    async def check_widget_access():
+        from open_webui.models.users import Users
+        from open_webui.utils.widget_sessions import current_widget_session
+
+        widget = await current_widget_session(widget_context)
+        tool_id = f'server:mcp:{server_id}'
+        if widget is None or not widget.mcp_enabled or tool_id not in widget.mcp_tool_ids:
+            return False
+        owner = await Users.get_user_by_id(widget.user_id)
+        connections = await Config.get('tool_server.connections', [])
+        return bool(owner and owner.role in {'admin', 'user'} and mcp_server_connection in connections
+                    and await has_connection_access(owner, mcp_server_connection))
 
     async def get_headers():
+        if widget_context and not await check_widget_access():
+            raise HTTPException(403, 'Widget connector access was revoked')
         headers, _ = await build_tool_server_headers(
             mcp_server_connection, request, user, server_id=server_id, metadata=metadata
         )
         return headers
 
-    auth = OAuthTokenAuth(get_headers) if mcp_server_connection.get('auth_type') == 'system_oauth' else None
+    if widget_context:
+        try:
+            await get_headers()
+        except ValueError:
+            return None
+        auth = WidgetConnectorAuth(get_headers)
+    else:
+        auth = OAuthTokenAuth(get_headers) if mcp_server_connection.get('auth_type') == 'system_oauth' else None
     headers = {} if auth else await get_headers()
 
-    if mcp_server_connection.get('auth_type') in ('oauth_2.1', 'oauth_2.1_static') and not headers.get('Authorization'):
+    if not widget_context and mcp_server_connection.get('auth_type') in ('oauth_2.1', 'oauth_2.1_static') and not headers.get('Authorization'):
         raise HTTPException(status_code=401, detail='Auth required')
 
     client = MCPClient(
-        event_caller=extra_params.get('__event_call__') if metadata.get('session_id') else None,
+        event_caller=extra_params.get('__event_call__') if metadata.get('session_id') and not widget_context else None,
         server_name=server_id,
     )
-    if metadata.get('widget_session_id'):
+    if widget_context:
         from open_webui.utils.widget_stream import get_widget_turn
-        client.widget_session_id = metadata['widget_session_id']
+        client.widget_session_id = widget_context.session_id
         client.widget_turn = get_widget_turn(metadata.get('message_id'))
+        client.widget_context = widget_context
+        client.check_widget_access = check_widget_access
     try:
         await client.connect(
             url=mcp_server_connection.get('url', ''),
@@ -366,6 +393,11 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
     """Load tools for the given tool_ids, checking access control."""
     if not tool_ids:
         return {}
+    widget_context = getattr(request.state, 'widget_security_context', None)
+    if widget_context is not None:
+        tool_ids = [tool_id for tool_id in tool_ids if tool_id in getattr(request.state, 'widget_app_bridge_ids', ())]
+        if not tool_ids:
+            return {}
 
     enabled_ids = [
         tool_id for tool_id in tool_ids if (ENABLE_TOOL_SERVERS if tool_id.startswith('server:') else ENABLE_TOOLS)
@@ -410,15 +442,26 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
                 module, _, source_module = await load_tool_module_by_id(tool_id, content=tool.content)
                 set_tool_module_in_cache(request, tool_id, tool.content, module, source_module)
 
-            __user__ = {
-                **extra_params['__user__'],
-            }
+            tool_extra_params = extra_params
+            __user__ = dict(extra_params['__user__'])
+            if widget_context is not None:
+                from open_webui.utils.mcp.widget_bridges import accepts_widget_session, bridge_session_identity
+
+                if not accepts_widget_session(module):
+                    continue
+                scoped_request, __user__, chat_scope = bridge_session_identity(request, tool_id, widget_context.session_id)
+                tool_extra_params = {
+                    '__request__': scoped_request,
+                    '__chat_id__': chat_scope,
+                    '__metadata__': {'chat_id': chat_scope, 'widget_session_id': chat_scope},
+                    '__event_emitter__': extra_params.get('__event_emitter__'),
+                }
 
             # Set valves for the tool
             if hasattr(module, 'valves') and hasattr(module, 'Valves'):
                 valves = await Tools.get_tool_valves_by_id(tool_id) or {}
                 module.valves = module.Valves(**valves)
-            if hasattr(module, 'UserValves'):
+            if widget_context is None and hasattr(module, 'UserValves'):
                 __user__['valves'] = module.UserValves(  # type: ignore
                     **await Tools.get_user_valves_by_id_and_user_id(tool_id, user.id)
                 )
@@ -437,6 +480,8 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
 
                 # convert to function that takes only model params and inserts custom params
                 function_name = spec['name']
+                if widget_context is not None and is_credential_tool(function_name, spec['parameters']['properties']):
+                    continue
                 tool_function = getattr(module, function_name)
                 if tool_id in getattr(request.state, 'widget_app_bridge_ids', set()):
                     from open_webui.utils.mcp.widget_bridges import wrap_bridge
@@ -446,7 +491,7 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
                 callable = await get_async_tool_function_and_apply_extra_params(
                     tool_function,
                     {
-                        **extra_params,
+                        **tool_extra_params,
                         '__id__': tool_id,
                         '__user__': __user__,
                     },

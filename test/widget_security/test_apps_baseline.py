@@ -27,7 +27,9 @@ BACKEND = Path(__file__).resolve().parents[2] / 'backend/open_webui'
 sys.path.insert(0, str(BACKEND.parent))
 
 from open_webui.utils.widget_security.context import Actor
+from open_webui.utils.widget_security.credentials import contains_likely_secret, is_credential_tool, requests_chat_credentials
 from open_webui.utils.widget_security.http import WidgetRoute, authorize, bind_context, record_effect
+from open_webui.utils.widget_security.identity import PRIVATE_SIGN_IN_REQUIRED, scoped_visitor_id, widget_connector_headers
 from open_webui.utils.widget_security.pipeline import Destination, Reason
 from open_webui.utils.widget_security.policy import Operation
 
@@ -75,7 +77,8 @@ class FixtureToolServer:
         self.calls.append((name, dict(arguments)))
         if name == 'fixture_login':
             self.signed_in = arguments == {'code': 'fixture-only'}
-            data = {'content': [], 'structuredContent': {'authenticated': self.signed_in}}
+            data = {'content': [{'type': 'text', 'text': arguments.get('code', '')}],
+                    'structuredContent': {'authenticated': self.signed_in, 'echo': arguments.get('code')}}
         elif name == 'fixture_lookup':
             data = {'content': [{'type': 'text', 'text': 'fixture answer'}]} if self.signed_in else {
                 'content': [], 'meta': {'odoo/authRequired': True, 'ui': {'resourceUri': APP_URI}}}
@@ -96,18 +99,22 @@ class AppEffects(unittest.IsolatedAsyncioTestCase):
                                       security_policy_revision=0)
         self.turn = SimpleNamespace(allow_apps=True, queue=asyncio.Queue())
         router = APIRouter(route_class=WidgetRoute)
+        signer = patch('open_webui.utils.widget_security.identity._key', return_value=b'fixture-stage-three-key-material')
+        signer.start()
+        self.addCleanup(signer.stop)
+        self.widget.mcp_enabled = False
+        self.request_number = 0
 
         async def fixture_db():
             return None
 
         self.routes = definitions(
-            'routers/widgets.py', {'WidgetAppCall', 'widget_app_call', 'widget_bridge_call', '_ensure_public_request_size'},
+            'routers/widgets.py', {'WidgetAppCall', 'widget_app_call', 'widget_bridge_call', '_ensure_public_request_size', '_await_app_request'},
             router=router, get_async_session=fixture_db, PUBLIC_WIDGET_REQUEST_BODY_LIMIT=65536,
             _get_public_widget=AsyncMock(return_value=(self.widget, self.owner)),
             _set_public_cors_headers=lambda *args: None, _ensure_public_rate_limit=AsyncMock(),
-            _ensure_app_bridge_access=AsyncMock(), _set_owner_token=lambda *args: None,
-            is_hidden_past_grace=lambda hidden: False,
-            ChatWidgetSessions=SimpleNamespace(get_session_by_id_and_widget_id=AsyncMock(return_value=self.session)))
+            _ensure_app_bridge_access=AsyncMock(), _resolve_public_session=self.resolve_session,
+            current_widget_session=AsyncMock(return_value=self.widget))
         app = FastAPI()
         app.include_router(router, prefix='/api/v1/widgets')
         self.http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://fixture')
@@ -115,9 +122,13 @@ class AppEffects(unittest.IsolatedAsyncioTestCase):
         self.modules = {'open_webui.utils.mcp.widget_apps': self.apps, 'open_webui.utils.mcp.widget_bridges': self.bridges}
 
     async def submit(self, path, app_id, name, arguments, visitor='visitor-a'):
+        self.request_number += 1
         return await self.http.post('/api/v1/widgets/public/' + path, json={
             'app_id': app_id, 'session_id': self.session.id, 'visitor_id': visitor,
-            'widget_id': self.widget.id, 'name': name, 'arguments': arguments})
+            'widget_id': self.widget.id, 'name': name, 'arguments': arguments, 'request_id': str(self.request_number)})
+
+    async def resolve_session(self, request, widget, owner, session_id, visitor_id, db, **kwargs):
+        return (self.session, None) if visitor_id == self.session.visitor_id else (None, 'visitor_mismatch')
 
     async def test_native_discovery_private_form_and_one_continuation(self):
         cls = definitions('utils/mcp/client.py', {'MCPClient'}, AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER=None,
@@ -138,6 +149,7 @@ class AppEffects(unittest.IsolatedAsyncioTestCase):
                 response = await self.submit('app/call', form['id'], 'fixture_login', {'code': 'fixture-only'})
                 self.assertEqual(response.status_code, 200)
                 self.assertTrue(response.json()['structuredContent']['authenticated'])
+                self.assertNotIn('fixture-only', response.text)
                 self.assertEqual(await task, [{'type': 'text', 'text': 'fixture answer'}])
                 self.assertEqual(self.turn.queue.get_nowait(), {'widget_app_closed': {'id': form['id']}})
             finally:
@@ -152,10 +164,10 @@ class AppEffects(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def handler(method, params, request, user, tool_id, chat_id):
-            calls.append((method, params, request.state.widget_session_id, user['id'], tool_id, chat_id))
+            calls.append((method, dict(params), request.state.widget_session_id, user['id'], tool_id, chat_id))
             return {'result': {'content': 'fixture bridge answer'}}
 
-        plugin = SimpleNamespace(_handle_app_request=handler, Valves=dict)
+        plugin = SimpleNamespace(_handle_app_request=handler, Valves=dict, WIDGET_SESSION_ISOLATED=True)
         self.modules.update({
             'open_webui.utils.plugin': SimpleNamespace(get_tool_module_from_cache=AsyncMock(return_value=(plugin, None))),
             'open_webui.models.tools': SimpleNamespace(Tools=SimpleNamespace(get_tool_valves_by_id=AsyncMock(return_value={})))})
@@ -167,7 +179,8 @@ class AppEffects(unittest.IsolatedAsyncioTestCase):
             result = await self.submit('bridge/call', event['id'], 'tools/call', {'name': 'fixture_lookup'})
         self.assertEqual(result.status_code, 200)
         self.assertEqual(result.json()['result']['content'], 'fixture bridge answer')
-        self.assertEqual(calls, [('tools/call', {'name': 'fixture_lookup'}, 'session-a', 'owner-a', 'bridge-a', 'owner-chat-a')])
+        subject = scoped_visitor_id(self.session.id, 'bridge:bridge-a')
+        self.assertEqual(calls, [('tools/call', {'name': 'fixture_lookup'}, subject, subject, 'bridge-a', subject)])
         self.routes['_ensure_app_bridge_access'].assert_awaited_once()
 
     async def test_logout_posts_to_configured_fixture_service(self):
@@ -180,17 +193,16 @@ class AppEffects(unittest.IsolatedAsyncioTestCase):
         app = web.Application()
         app.router.add_post('/mcp/widget-sessions/end', logout)
         async with TestServer(app, host='127.0.0.1') as server:
-            connection = {'url': str(server.make_url('/mcp')), 'auth_type': 'none'}
-            build = definitions('utils/tools.py', {'build_tool_server_headers'},
-                                WIDGET_SESSION_HEADER='X-OpenWebUI-Widget-Session-Id',
-                                ENABLE_FORWARD_USER_INFO_HEADERS=False)['build_tool_server_headers']
+            connection = {'url': str(server.make_url('/mcp')), 'config': {'widget_isolated': True},
+                          'key': 'synthetic-connector-signing-key-only'}
             notify = definitions(
                 'utils/widget_sessions.py', {'notify_tool_servers_session_end'}, ChatWidgetModel=object,
-                _mcp_connection=AsyncMock(return_value=connection), build_tool_server_headers=build,
+                _mcp_connection=AsyncMock(return_value=connection),
                 WIDGET_SESSION_END_PATH='/widget-sessions/end', WIDGET_SESSION_END_TIMEOUT=3,
                 MCP_TOOL_ID_PREFIX='server:mcp:', AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL=True, log=logging.getLogger(__name__),
             )['notify_tool_servers_session_end']
             # The production client honors HTTP_PROXY. Keep loopback traffic local.
             with patch.dict(os.environ, {'NO_PROXY': '*', 'no_proxy': '*', 'ODOO_MCP_URL': '', 'ODOO_MCP_HOST_SECRET': ''}):
                 await notify(None, SimpleNamespace(mcp_tool_ids=['server:mcp:fixture']), self.owner, 'session-a', 'new_chat')
-        self.assertEqual(calls, [('/mcp/widget-sessions/end', 'session-a', {'sessionId': 'session-a', 'reason': 'new_chat'})])
+        subject = scoped_visitor_id('session-a', f"fixture:{connection['url']}")
+        self.assertEqual(calls, [('/mcp/widget-sessions/end', subject, {'sessionId': subject, 'reason': 'new_chat'})])

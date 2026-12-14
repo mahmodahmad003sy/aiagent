@@ -4,14 +4,12 @@ import asyncio
 import json
 import logging
 import time
-from datetime import timedelta
 from typing import Literal, Optional
 from urllib.parse import urlparse
-from uuid import uuid4
+from uuid import UUID, uuid4
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.security import HTTPAuthorizationCredentials
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.internal.db import get_async_session
 from open_webui.models.chat_widgets import (
@@ -38,24 +36,30 @@ from open_webui.models.chat_widget_crawl import (
 from open_webui.models.chats import ChatForm, Chats
 from open_webui.models.folders import FolderForm, Folders
 from open_webui.models.users import Users
-from open_webui.utils.auth import create_token, get_verified_user
+from open_webui.utils.auth import get_verified_user
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.models import get_all_models, get_filtered_models
 from open_webui.utils.rate_limit import RateLimiter
 from open_webui.utils.widget_crawl_jobs import request_cancel as request_widget_job_cancel
 from open_webui.utils.widget_security.context import Actor
+from open_webui.utils.widget_security.credentials import contains_likely_secret
 from open_webui.utils.widget_security.http import WidgetRoute, authorize, bind_context, record_effect
+from open_webui.utils.widget_security.identity import (
+    PRIVATE_SIGN_IN_REQUIRED, canonical_origin, issue_session_capability, request_origin, scoped_visitor_id,
+    valid_session_capability,
+)
 from open_webui.utils.widget_security.pipeline import Attributes, Destination, Reason
 from open_webui.utils.widget_security.policy import Operation, PLATFORM_MESSAGE_LIMIT
 from open_webui.utils.widget_knowledge_sync import delete_widget_knowledge
 from open_webui.utils.widget_secrets import redact_widget_session_secrets
 from open_webui.utils.widget_defaults import widget_system_prompt, widget_welcome_message
 from open_webui.utils.widget_sessions import (
+    current_widget_session,
     end_widget_session,
     hide_widget_session,
-    is_hidden_past_grace,
     normalize_end_reason,
-    notify_tool_servers_session_end,
+    revoke_widget_sessions,
+    session_expiry_reason,
 )
 from open_webui.utils.widget_stream import (
     WIDGET_ERROR_MESSAGE,
@@ -64,6 +68,7 @@ from open_webui.utils.widget_stream import (
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import aliased
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import Response, StreamingResponse, FileResponse
@@ -78,9 +83,30 @@ class WidgetAppCall(BaseModel):
     session_id: str = Field(max_length=128)
     visitor_id: str = Field(max_length=128)
     app_id: str = Field(max_length=128)
+    session_capability: str | None = Field(default=None, max_length=2048)
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
     name: str = Field(max_length=128)
     arguments: dict = Field(default_factory=dict)
     model_config = ConfigDict(extra='forbid')
+
+
+async def _await_app_request(request, effect):
+    async def wait_for_disconnect():
+        while (await request.receive())['type'] != 'http.disconnect':
+            pass
+
+    action = asyncio.ensure_future(effect)
+    disconnected = asyncio.create_task(wait_for_disconnect())
+    try:
+        done, _ = await asyncio.wait((action, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        if disconnected in done:
+            raise HTTPException(409, 'The app request was closed')
+        return action.result()
+    finally:
+        for task in (action, disconnected):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(action, disconnected, return_exceptions=True)
 
 
 @router.post('/public/app/call')
@@ -95,10 +121,11 @@ async def widget_app_call(request: Request, http_response: Response,
         form = WidgetAppCall.model_validate_json(raw)
     except Exception:
         raise HTTPException(400, 'Invalid app request') from None
-    widget, _ = await _get_public_widget(request, db, token=token, widget_id=form.widget_id)
+    widget, owner = await _get_public_widget(request, db, token=token, widget_id=form.widget_id)
     _set_public_cors_headers(http_response, request, widget)
-    session = await ChatWidgetSessions.get_session_by_id_and_widget_id(form.session_id, widget.id, db=db)
-    if not session or session.ended_at or session.visitor_id != form.visitor_id or is_hidden_past_grace(session.hidden_at):
+    session, _ = await _resolve_public_session(request, widget, owner, form.session_id, form.visitor_id, db,
+                                              capability=form.session_capability, resume_hidden=False)
+    if not session:
         raise HTTPException(403, 'This conversation has ended')
     await _ensure_public_rate_limit(request, widget, form.visitor_id)
     from open_webui.utils.mcp.widget_apps import submit
@@ -107,7 +134,9 @@ async def widget_app_call(request: Request, http_response: Response,
         authorize(None, Operation.EXECUTE, '', Destination.TOOL)
     started = time.perf_counter()
     try:
-        return await submit(form.app_id, session.id, form.name, form.arguments, context=context)
+        return await _await_app_request(request, submit(
+            form.app_id, session.id, form.name, form.arguments, context=context, request_id=form.request_id,
+        ))
     except TimeoutError:
         record_effect(context, Operation.EXECUTE, started, reason=Reason.TIMEOUT)
         raise HTTPException(409, 'The form is unavailable. Please try your request again.') from None
@@ -145,11 +174,14 @@ async def widget_bridge_call(request: Request, http_response: Response,
         raise HTTPException(400, 'Invalid app request') from None
     widget, owner = await _get_public_widget(request, db, token=token, widget_id=form.widget_id)
     _set_public_cors_headers(http_response, request, widget)
-    session = await ChatWidgetSessions.get_session_by_id_and_widget_id(form.session_id, widget.id, db=db)
-    if not session or session.ended_at or session.visitor_id != form.visitor_id or is_hidden_past_grace(session.hidden_at):
+    session, _ = await _resolve_public_session(request, widget, owner, form.session_id, form.visitor_id, db,
+                                              capability=form.session_capability, resume_hidden=False)
+    if not session:
         raise HTTPException(403, 'This conversation has ended')
     await _ensure_public_rate_limit(request, widget, form.visitor_id)
-    from open_webui.utils.mcp.widget_bridges import get_app, call_bridge_app
+    from open_webui.utils.mcp.widget_bridges import (
+        accepts_widget_session, bridge_session_identity, call_bridge_app, claim_request, get_app, uses_private_credentials,
+    )
     try:
         app = get_app(form.app_id, session.id)
     except ValueError:
@@ -160,25 +192,50 @@ async def widget_bridge_call(request: Request, http_response: Response,
     await _ensure_app_bridge_access(request, [tool_id], owner, db)
     if form.name not in {'tools/call', 'resources/read', 'resources/list'}:
         raise HTTPException(400, 'Unsupported app method')
+    if uses_private_credentials(form.name, form.arguments):
+        raise HTTPException(403, PRIVATE_SIGN_IN_REQUIRED)
     context = bind_context(request, widget, Actor.VISITOR, session=session)
     operation = Operation.EXECUTE if form.name == 'tools/call' else Operation.READ_RESOURCE
     authorize(context, operation, tool_id, Destination.TOOL)
     from open_webui.utils.plugin import get_tool_module_from_cache
     from open_webui.models.tools import Tools
     module, _ = await get_tool_module_from_cache(request, tool_id)
-    module.valves = module.Valves(**(await Tools.get_tool_valves_by_id(tool_id) or {}))
-    _set_owner_token(request, owner)
-    request.state.widget_session_id = session.id
-    started = time.perf_counter()
+    if not accepts_widget_session(module):
+        raise HTTPException(403, PRIVATE_SIGN_IN_REQUIRED)
+    if hasattr(module, 'Valves'):
+        module.valves = module.Valves(**(await Tools.get_tool_valves_by_id(tool_id) or {}))
+    if not await current_widget_session(context):
+        raise HTTPException(403, 'This conversation has ended')
+    bridge_request, bridge_user, bridge_chat_id = bridge_session_identity(request, tool_id, session.id)
     try:
-        return await asyncio.wait_for(call_bridge_app(
-            module, form.name, form.arguments, request, owner.model_dump(), tool_id,
-            session.chat_id), timeout=60)
+        claim_request(get_app(form.app_id, session.id), form.request_id)
+    except ValueError:
+        raise HTTPException(409, 'App request is unavailable') from None
+    started = time.perf_counter()
+    task = asyncio.create_task(call_bridge_app(
+        module, form.name, form.arguments, bridge_request, bridge_user, tool_id, bridge_chat_id,
+    ))
+    tasks = app.setdefault('tasks', set())
+    tasks.add(task)
+    try:
+        result = await asyncio.wait_for(_await_app_request(request, task), timeout=60)
+        if not await current_widget_session(context):
+            raise HTTPException(403, 'This conversation has ended')
+        return result
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():
+            raise
+        raise HTTPException(403, 'This conversation has ended') from None
+    except HTTPException:
+        raise
     except TimeoutError:
         record_effect(context, operation, started, reason=Reason.TIMEOUT)
         raise HTTPException(502, 'The app could not connect. Please try again.') from None
     except Exception:
         raise HTTPException(502, 'The app could not connect. Please try again.') from None
+    finally:
+        tasks.discard(task)
+        form.arguments.clear()
 
 
 @router.get('/public/embed.js', include_in_schema=False)
@@ -212,7 +269,6 @@ PUBLIC_WIDGET_VISITOR_RATE_LIMIT = 20
 PUBLIC_WIDGET_RATE_LIMIT_WINDOW = 60
 PUBLIC_WIDGET_STREAM_KEEPALIVE = 15
 PUBLIC_WIDGET_RESUME_MESSAGE_LIMIT = 100
-WIDGET_OWNER_TOKEN_TTL = timedelta(minutes=15)
 WIDGET_FOLDER_PREFIX = 'Widget: '
 WIDGET_RESPONSE_INSTRUCTION = (
     'Format answers using Markdown: use real tables, numbered lists, and emphasis when useful. '
@@ -252,6 +308,8 @@ class PublicWidgetChatForm(BaseModel):
     message: str = Field(min_length=1, max_length=PUBLIC_WIDGET_CHAT_MESSAGE_LIMIT)
     widget_id: Optional[str] = Field(default=None, max_length=128)
     session_id: Optional[str] = Field(default=None, max_length=128)
+    session_capability: str | None = Field(default=None, max_length=2048)
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
     visitor_id: Optional[str] = Field(default=None, max_length=128)
     stream: bool = False
     model_config = ConfigDict(extra='forbid')
@@ -268,6 +326,8 @@ class PublicWidgetChatForm(BaseModel):
 class PublicWidgetChatResponse(BaseModel):
     widget_id: str
     session_id: str
+    session_capability: str
+    visitor_id: str
     message_id: str
     assistant_message_id: Optional[str] = None
     content: Optional[str] = None
@@ -282,6 +342,7 @@ class PublicWidgetChatResponse(BaseModel):
 class PublicWidgetSessionResumeForm(BaseModel):
     widget_id: Optional[str] = Field(default=None, max_length=128)
     session_id: str = Field(min_length=1, max_length=128)
+    session_capability: str | None = Field(default=None, max_length=2048)
     visitor_id: str = Field(min_length=1, max_length=128)
     model_config = ConfigDict(extra='forbid')
 
@@ -299,6 +360,7 @@ class PublicWidgetResumeMessage(BaseModel):
 class PublicWidgetSessionResumeResponse(BaseModel):
     active: bool
     session_id: Optional[str] = None
+    session_capability: str | None = None
     previous_session_end: Optional[str] = None
     messages: list[PublicWidgetResumeMessage] = Field(default_factory=list)
 
@@ -306,6 +368,7 @@ class PublicWidgetSessionResumeResponse(BaseModel):
 class PublicWidgetSessionEndForm(BaseModel):
     widget_id: Optional[str] = Field(default=None, max_length=128)
     session_id: str = Field(min_length=1, max_length=128)
+    session_capability: str | None = Field(default=None, max_length=2048)
     visitor_id: Optional[str] = Field(default=None, max_length=128)
     reason: Optional[str] = Field(default=None, max_length=40)
     model_config = ConfigDict(extra='ignore')
@@ -402,9 +465,7 @@ def _set_public_cors_headers(response: Response, request: Request, widget: ChatW
     origin = request.headers.get('origin')
     if not origin:
         response.headers.setdefault('Access-Control-Allow-Origin', '*')
-    elif widget is None or not widget.allowed_domains or any(
-        _domain_matches(_domain_from_value(origin) or '', allowed_domain) for allowed_domain in widget.allowed_domains
-    ):
+    elif canonical_origin(origin) and (widget is None or _origin_allowed(request, widget)):
         response.headers['Access-Control-Allow-Origin'] = origin
         response.headers['Vary'] = 'Origin'
 
@@ -426,10 +487,6 @@ def _domain_from_value(value: str | None) -> Optional[str]:
     return host.strip('.') if host else None
 
 
-def _request_domain(request: Request) -> Optional[str]:
-    return _domain_from_value(request.headers.get('origin')) or _domain_from_value(request.headers.get('referer'))
-
-
 def _domain_matches(domain: str, allowed_domain: str) -> bool:
     allowed = _domain_from_value(allowed_domain)
     if not allowed:
@@ -442,19 +499,19 @@ def _domain_matches(domain: str, allowed_domain: str) -> bool:
     return domain == allowed
 
 
-def _ensure_domain_allowed(request: Request, widget: ChatWidgetModel) -> None:
-    # Hosted previews use the same API origin. External embeds still use the allowlist.
-    origin = request.headers.get('origin')
-    referer = request.headers.get('referer')
-    source = urlparse(origin or referer or '')
-    if (source.scheme, source.netloc) == (request.url.scheme, request.url.netloc):
-        return
-    allowed_domains = widget.allowed_domains or []
-    if not allowed_domains:
-        return
+def _origin_allowed(request: Request, widget: ChatWidgetModel) -> bool:
+    origin = request_origin(request)
+    if not origin:
+        return False
+    if origin == canonical_origin(str(request.base_url), allow_path=True) or not widget.allowed_domains:
+        return True
+    domain = _domain_from_value(origin)
+    return any(origin == canonical_origin(rule) if '://' in rule else
+               _domain_matches(domain or '', rule) for rule in widget.allowed_domains)
 
-    domain = _request_domain(request)
-    if not domain or not any(_domain_matches(domain, allowed_domain) for allowed_domain in allowed_domains):
+
+def _ensure_domain_allowed(request: Request, widget: ChatWidgetModel) -> None:
+    if not _origin_allowed(request, widget):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
@@ -483,22 +540,15 @@ async def _get_public_widget(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     _ensure_domain_allowed(request, widget)
+    request.state.public_widget_request = True
 
     owner = await Users.get_user_by_id(widget.user_id, db=db)
-    if not owner:
+    if not owner or owner.role not in {'user', 'admin'}:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
     if check_model:
         await _ensure_model_access(request, widget.model_id, owner, db)
     return widget, owner
-
-
-def _set_owner_token(request: Request, owner) -> None:
-    # MCP servers using auth_type "session" read request.state.token.credentials.
-    request.state.token = HTTPAuthorizationCredentials(
-        scheme='Bearer',
-        credentials=create_token(data={'id': owner.id, 'typ': 'widget'}, expires_delta=WIDGET_OWNER_TOKEN_TTL),
-    )
 
 
 async def _resolve_public_session(
@@ -508,6 +558,9 @@ async def _resolve_public_session(
     session_id: Optional[str],
     visitor_id: Optional[str],
     db: AsyncSession,
+    *,
+    capability: str | None,
+    resume_hidden: bool = True,
 ) -> tuple[Optional[ChatWidgetSessionModel], Optional[str]]:
     """Return (session to continue, why the requested session was not continued).
 
@@ -525,23 +578,19 @@ async def _resolve_public_session(
     if not visitor_id or session.visitor_id != visitor_id:
         return None, 'visitor_mismatch'
 
-    if session.ended_at:
-        return None, session.end_reason or 'ended'
-
-    # The page was hidden and no page of the site came back in time: the tab was closed.
-    if is_hidden_past_grace(session.hidden_at):
-        _set_owner_token(request, owner)
-        await end_widget_session(request, widget, owner, session.id, session.chat_id, 'page_close')
-        return None, 'page_close'
-
-    idle_minutes = widget.session_idle_minutes or 0
-    if idle_minutes and session.last_activity_at < int(time.time()) - idle_minutes * 60:
-        _set_owner_token(request, owner)
-        await end_widget_session(request, widget, owner, session.id, session.chat_id, 'idle_timeout')
-        return None, 'idle_timeout'
-
-    if session.hidden_at:
-        await ChatWidgetSessions.set_hidden_at(session.id, None, db=db)
+    if not valid_session_capability(capability, widget, session, request_origin(request)):
+        return None, 'visitor_mismatch'
+    reason = session_expiry_reason(widget, session)
+    if reason:
+        if session.ended_at is None:
+            await end_widget_session(request, widget, owner, session.id, session.chat_id, reason,
+                                     expected_hidden_at=session.hidden_at if reason == 'page_close' else None)
+        return None, reason
+    if session.hidden_at is not None and not resume_hidden:
+        return None, 'page_hidden'
+    if session.hidden_at is not None:
+        if not await ChatWidgetSessions.set_hidden_at(session.id, None, db=db, expected_hidden_at=session.hidden_at):
+            return None, 'page_close'
 
     return session, None
 
@@ -777,13 +826,18 @@ async def create_public_widget_chat_message(
     widget, owner = await _get_public_widget(request, db, token=token, widget_id=form_data.widget_id, check_model=False)
     await _ensure_public_rate_limit(request, widget, form_data.visitor_id or form_data.session_id)
     _set_public_cors_headers(http_response, request, widget)
+    if contains_likely_secret(form_data.message, private_tools=widget.mcp_enabled or widget.mcp_apps_enabled):
+        raise HTTPException(422, PRIVATE_SIGN_IN_REQUIRED, headers=dict(http_response.headers))
+    if (widget.mcp_enabled or widget.mcp_apps_enabled) and not form_data.request_id:
+        raise HTTPException(422, 'A request ID is required for a widget with connected apps')
     context = bind_context(request, widget, Actor.VISITOR)
     authorize(context, Operation.ACCEPT_MESSAGE, widget.id, Destination.WIDGET,
               Attributes(message_chars=len(form_data.message)))
     await _ensure_model_access(request, widget.model_id, owner, db)
 
     session, previous_session_end = await _resolve_public_session(
-        request, widget, owner, form_data.session_id, form_data.visitor_id, db
+        request, widget, owner, form_data.session_id, form_data.visitor_id, db,
+        capability=form_data.session_capability,
     )
     new_session = session is None
     if new_session:
@@ -791,31 +845,43 @@ async def create_public_widget_chat_message(
             widget.id,
             ChatWidgetSessionForm(
                 visitor_id=form_data.visitor_id or str(uuid4()),
+                session_epoch=widget.session_epoch,
                 model_id=widget.model_id,
             ),
             db=db,
         )
 
-    chat_id, parent_message_id = await _ensure_session_chat(widget, session, form_data.message)
+    capability = issue_session_capability(widget, session, request_origin(request))
     # Credentials from earlier turns must be masked before the pipeline reloads the history.
-    await _redact_session(chat_id, widget.user_id, session.id, widget.id)
+    await _redact_session(session.chat_id, widget.user_id, session.id, widget.id)
+    chat_id, parent_message_id = await _ensure_session_chat(widget, session, form_data.message)
 
-    message = await ChatWidgetMessages.insert_new_message(
-        session.id,
-        widget.id,
-        ChatWidgetMessageForm(
-            role='user',
-            content=form_data.message,
-            model_id=widget.model_id,
-        ),
-        db=db,
-    )
+    message_id = None
+    if form_data.request_id and not new_session:
+        # A replay within the same conversation conflicts with this message's primary key
+        # before the completion handler can invoke a model or connector again.
+        message_id = str(UUID(hex=scoped_visitor_id(session.id, f'chat-request:{form_data.request_id}')[:32], version=4))
+    try:
+        message = await ChatWidgetMessages.insert_new_message(
+            session.id, widget.id, ChatWidgetMessageForm(role='user', content=form_data.message, model_id=widget.model_id),
+            db=db, message_id=message_id,
+        )
+    except IntegrityError:
+        if db is not None:
+            await db.rollback()
+            existing = await db.get(ChatWidgetMessage, message_id) if message_id else None
+        else:
+            existing = await ChatWidgetMessages.get_message_by_id(message_id) if message_id else None
+        if existing and existing.session_id == session.id and existing.widget_id == widget.id:
+            raise HTTPException(409, 'This widget message was already submitted') from None
+        raise
 
     user_message_id = str(uuid4())
     assistant_message_id = str(uuid4())
     context = bind_context(request, widget, Actor.VISITOR, session=session, turn_id=assistant_message_id)
 
     system_prompt = widget_system_prompt(widget.system_prompt)
+    system_prompt += '\nCredentials belong in an approved private sign-in form. Never ask for a password, verification code or other secret in chat.'
     if widget.knowledge_id:
         system_prompt = f'{system_prompt}\n\n{WIDGET_KNOWLEDGE_INSTRUCTION}'.strip()
 
@@ -845,18 +911,20 @@ async def create_public_widget_chat_message(
     if widget.mcp_enabled and widget.mcp_tool_ids:
         form_payload['tool_ids'] = list(widget.mcp_tool_ids)
     if widget.mcp_apps_enabled:
-        await _ensure_app_bridge_access(request, widget.mcp_app_tool_ids, owner, db)
-        form_payload.setdefault('tool_ids', []).extend(widget.mcp_app_tool_ids)
-    request.state.widget_app_bridge_ids = set(widget.mcp_app_tool_ids) if widget.mcp_apps_enabled else set()
+        available = {bridge['id'] for bridge in await list_widget_app_bridges(request, owner, db)}
+        bridge_ids = [tool_id for tool_id in widget.mcp_app_tool_ids if tool_id in available]
+        form_payload.setdefault('tool_ids', []).extend(bridge_ids)
+    else:
+        bridge_ids = []
+    request.state.widget_app_bridge_ids = set(bridge_ids)
     if widget.knowledge_id:
         form_payload['files'] = [{'type': 'collection', 'id': widget.knowledge_id}]
 
-    _set_owner_token(request, owner)
-    # Tool servers key visitor logins by this id (sent as X-OpenWebUI-Widget-Session-Id).
     request.state.widget_session_id = session.id
 
     turn = register_widget_turn(assistant_message_id)
     turn.allow_apps = form_data.stream
+    turn.session_id = session.id
     widget_id, session_id, model_id, owner_id = widget.id, session.id, widget.model_id, widget.user_id
 
     saved_assistant = None
@@ -866,66 +934,82 @@ async def create_public_widget_chat_message(
         started = time.perf_counter()
         try:
             await request.app.state.CHAT_COMPLETION_HANDLER(request, form_payload, user=owner)
-        except HTTPException as exc:
-            turn.handle_event({'type': 'chat:message:error', 'data': {'error': {'content': str(exc.detail)}}})
-        except Exception as exc:
-            turn.handle_event({'type': 'chat:message:error', 'data': {'error': {'content': str(exc)}}})
+        except Exception:
+            turn.handle_event({'type': 'chat:message:error', 'data': {'error': {'content': WIDGET_ERROR_MESSAGE}}})
         finally:
             try:
-                record_effect(context, Operation.SEND_MODEL, started,
-                              reason=Reason.EFFECT_FAILED if turn.error else Reason.ALLOWED, usage=turn.usage)
-                saved_assistant = await _save_assistant_message(
-                    session_id,
-                    widget_id,
-                    model_id,
-                    turn.content,
-                    parent_message_id=message.id,
-                    usage=turn.usage,
-                    error={'content': turn.error} if turn.error else None,
-                    db=None,
-                )
-                await ChatWidgetSessions.update_chat_link(session_id, chat_last_message_id=assistant_message_id)
+                if not turn.revoked:
+                    if turn.final_text is None and not turn.error and turn.content:
+                        turn.queue.put_nowait({'widget_final': {'content': turn.content}})
+                    record_effect(context, Operation.SEND_MODEL, started,
+                                  reason=Reason.EFFECT_FAILED if turn.error else Reason.ALLOWED, usage=turn.usage)
+                    saved_assistant = await _save_assistant_message(
+                        session_id, widget_id, model_id, turn.content, parent_message_id=message.id,
+                        usage=turn.usage, error={'content': turn.error} if turn.error else None, db=None,
+                    )
+                    await ChatWidgetSessions.update_chat_link(session_id, chat_last_message_id=assistant_message_id)
             finally:
                 unregister_widget_turn(assistant_message_id)
                 turn.queue.put_nowait(None)
                 await _redact_session(chat_id, owner_id, session_id, widget_id)
 
     task = asyncio.create_task(run_turn())
+    turn.task = task
 
     if form_data.stream:
         async def event_stream():
             widget_event = {
                 'session_id': session_id,
+                'session_capability': capability,
+                'visitor_id': session.visitor_id,
                 'message_id': message.id,
                 'created_at': message.created_at,
                 'new_session': new_session,
                 'previous_session_end': previous_session_end,
             }
-            yield f'data: {JSONCodec.dumps({"widget": widget_event})}\n\n'
-            while True:
-                try:
-                    item = await asyncio.wait_for(turn.queue.get(), timeout=PUBLIC_WIDGET_STREAM_KEEPALIVE)
-                except asyncio.TimeoutError:
-                    yield ': ping\n\n'
-                    continue
-                if item is None:
-                    break
-                yield f'data: {JSONCodec.dumps(item)}\n\n'
+            completed = False
+            try:
+                yield f'data: {JSONCodec.dumps({"widget": widget_event})}\n\n'
+                while True:
+                    try:
+                        item = await asyncio.wait_for(turn.queue.get(), timeout=PUBLIC_WIDGET_STREAM_KEEPALIVE)
+                    except asyncio.TimeoutError:
+                        yield ': ping\n\n'
+                        continue
+                    if item is None:
+                        completed = True
+                        break
+                    yield f'data: {JSONCodec.dumps(item)}\n\n'
+            finally:
+                if not completed:
+                    from open_webui.utils.mcp.widget_apps import cancel_session
+                    from open_webui.utils.mcp.widget_bridges import revoke_session
+                    turn.allow_apps = False
+                    cancel_session(session_id, turn_id=assistant_message_id)
+                    revoke_session(session_id, turn_id=assistant_message_id)
             if saved_assistant:
                 receipt = {'id': saved_assistant.id, 'created_at': saved_assistant.created_at, 'session_id': session_id}
                 yield f'data: {JSONCodec.dumps({"widget_saved": receipt})}\n\n'
             yield 'data: [DONE]\n\n'
 
         stream_response = StreamingResponse(event_stream(), media_type='text/event-stream')
-        stream_response.headers['Cache-Control'] = 'no-cache'
+        stream_response.headers['Cache-Control'] = 'no-store'
         stream_response.headers['X-Accel-Buffering'] = 'no'
         _set_public_cors_headers(stream_response, request, widget)
         return stream_response
 
-    await task
+    try:
+        await task
+    except asyncio.CancelledError:
+        if not turn.revoked or asyncio.current_task().cancelling():
+            raise
+        raise HTTPException(403, 'This conversation has ended') from None
+    http_response.headers['Cache-Control'] = 'no-store'
     return PublicWidgetChatResponse(
         widget_id=widget.id,
         session_id=session.id,
+        session_capability=capability,
+        visitor_id=session.visitor_id,
         message_id=message.id,
         assistant_message_id=saved_assistant.id if saved_assistant else None,
         created_at=message.created_at,
@@ -959,14 +1043,14 @@ async def end_public_widget_session(
     _set_public_cors_headers(response, request, widget)
 
     session = await ChatWidgetSessions.get_session_by_id_and_widget_id(form_data.session_id, widget.id, db=db)
-    if not session or not form_data.visitor_id or session.visitor_id != form_data.visitor_id:
+    if (not session or session.visitor_id != form_data.visitor_id
+            or not valid_session_capability(form_data.session_capability, widget, session, request_origin(request))):
         # Same answer either way, so session ids cannot be probed.
         record_effect(None, Operation.END_SESSION, time.perf_counter(), reason=Reason.OUT_OF_SCOPE)
         return response
 
     context = bind_context(request, widget, Actor.VISITOR, session=session)
     authorize(context, Operation.END_SESSION, session.id, Destination.WIDGET)
-    _set_owner_token(request, owner)
     if form_data.reason == 'page_hide':
         # Navigation to another page of the site and closing the tab look the same here.
         if not session.ended_at:
@@ -1003,7 +1087,8 @@ async def resume_public_widget_session(
     _set_public_cors_headers(http_response, request, widget)
 
     session, previous_session_end = await _resolve_public_session(
-        request, widget, owner, form_data.session_id, form_data.visitor_id, db
+        request, widget, owner, form_data.session_id, form_data.visitor_id, db,
+        capability=form_data.session_capability,
     )
     if not session:
         return PublicWidgetSessionResumeResponse(active=False, previous_session_end=previous_session_end)
@@ -1025,7 +1110,9 @@ async def resume_public_widget_session(
         for message in stored
         if message.role in {'user', 'assistant'}
     ][-PUBLIC_WIDGET_RESUME_MESSAGE_LIMIT:]
-    return PublicWidgetSessionResumeResponse(active=True, session_id=session.id, messages=messages)
+    http_response.headers['Cache-Control'] = 'no-store'
+    return PublicWidgetSessionResumeResponse(active=True, session_id=session.id, messages=messages,
+                                             session_capability=issue_session_capability(widget, session, request_origin(request)))
 
 
 class PublicWidgetFeedbackForm(PublicWidgetSessionResumeForm):
@@ -1044,11 +1131,12 @@ async def save_public_widget_feedback(
     db: AsyncSession = Depends(get_async_session),
 ):
     _ensure_public_request_size(request)
-    widget, _ = await _get_public_widget(request, db, token=token, widget_id=form_data.widget_id)
+    widget, owner = await _get_public_widget(request, db, token=token, widget_id=form_data.widget_id)
     _set_public_cors_headers(http_response, request, widget)
     await _ensure_public_rate_limit(request, widget, form_data.visitor_id)
-    session = await ChatWidgetSessions.get_session_by_id_and_widget_id(form_data.session_id, widget.id, db=db)
-    if not session or session.visitor_id != form_data.visitor_id:
+    session, _ = await _resolve_public_session(request, widget, owner, form_data.session_id, form_data.visitor_id, db,
+                                              capability=form_data.session_capability, resume_hidden=False)
+    if not session:
         raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
     message = await db.get(ChatWidgetMessage, form_data.message_id)
     if (not message or message.widget_id != widget.id or message.session_id != session.id
@@ -1146,8 +1234,7 @@ async def delete_widget_session(
     if not session:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
 
-    if widget.mcp_enabled and not session.ended_at:
-        await notify_tool_servers_session_end(request, widget, user, session.id, 'deleted')
+    await end_widget_session(request, widget, user, session.id, session.chat_id, 'deleted')
 
     if session.chat_id:
         await Chats.delete_chat_by_id_and_user_id(session.chat_id, widget.user_id)
@@ -1189,7 +1276,7 @@ async def update_widget_by_id(
     app_ids = form_data.mcp_app_tool_ids if form_data.mcp_app_tool_ids is not None else existing.mcp_app_tool_ids
     if apps_enabled and not app_ids:
         raise HTTPException(400, 'Select at least one MCP App Bridge')
-    if apps_enabled or form_data.mcp_app_tool_ids is not None:
+    if form_data.enabled is not False and (apps_enabled or form_data.mcp_app_tool_ids is not None):
         await _ensure_app_bridge_access(request, app_ids, user, db)
     effective_enabled = form_data.mcp_enabled if form_data.mcp_enabled is not None else existing.mcp_enabled
     effective_ids = form_data.mcp_tool_ids if form_data.mcp_tool_ids is not None else existing.mcp_tool_ids
@@ -1201,11 +1288,14 @@ async def update_widget_by_id(
     widget = await ChatWidgets.update_widget_by_id_and_user_id(widget_id, existing.user_id, form_data, db=db)
     if not widget:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    if widget.session_epoch != existing.session_epoch:
+        await revoke_widget_sessions(request, existing, user, 'widget_changed', before_epoch=widget.session_epoch)
     return widget
 
 
 @router.delete('/{widget_id}', response_model=bool)
 async def delete_widget_by_id(
+    request: Request,
     widget_id: str,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
@@ -1214,6 +1304,8 @@ async def delete_widget_by_id(
     if not widget:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
 
+    await ChatWidgets.update_widget_by_id_and_user_id(widget.id, widget.user_id, ChatWidgetUpdateForm(enabled=False), db=db)
+    await revoke_widget_sessions(request, widget, user, 'deleted')
     request_widget_job_cancel(widget.id)
     if widget.knowledge_id:
         await delete_widget_knowledge(widget.id, widget.knowledge_id)
@@ -1229,6 +1321,7 @@ async def delete_widget_by_id(
 
 @router.post('/{widget_id}/rotate-token', response_model=ChatWidgetModel)
 async def rotate_widget_token(
+    request: Request,
     widget_id: str,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
@@ -1239,4 +1332,5 @@ async def rotate_widget_token(
     widget = await ChatWidgets.rotate_token_by_id_and_user_id(widget_id, existing.user_id, db=db)
     if not widget:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    await revoke_widget_sessions(request, existing, user, 'token_rotated', before_epoch=widget.session_epoch)
     return widget

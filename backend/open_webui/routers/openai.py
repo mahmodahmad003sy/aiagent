@@ -172,13 +172,16 @@ async def get_headers_and_cookies(
         ),
     }
 
-    if ENABLE_FORWARD_USER_INFO_HEADERS and user:
+    widget_request = getattr(request.state, 'public_widget_request', False)
+    if ENABLE_FORWARD_USER_INFO_HEADERS and user and not widget_request:
         headers = include_user_info_headers(headers, user)
         if metadata and metadata.get('chat_id'):
             headers[FORWARD_SESSION_INFO_HEADER_CHAT_ID] = metadata.get('chat_id')
 
     token = None
     auth_type = config.get('auth_type')
+    if widget_request and auth_type in {'session', 'system_oauth'}:
+        raise HTTPException(403, 'This model connection requires a separate account')
 
     if auth_type == 'bearer' or auth_type is None:
         # Default to bearer if not specified
@@ -210,7 +213,7 @@ async def get_headers_and_cookies(
     if token:
         headers['Authorization'] = f'Bearer {token}'
 
-    if config.get('headers') and isinstance(config.get('headers'), dict):
+    if not widget_request and config.get('headers') and isinstance(config.get('headers'), dict):
         custom_headers = await get_custom_headers(config.get('headers'), user, metadata, request=request)
         headers.update(custom_headers)
 

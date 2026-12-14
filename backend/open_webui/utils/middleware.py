@@ -2083,11 +2083,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     pending_assistant_message = None
     chat = await Chats.get_chat_by_id(chat_id) if is_saved_chat_id(chat_id) else None
     is_note_chat = bool(chat and (chat.meta or {}).get('internal') is True and (chat.meta or {}).get('type') == 'note')
-    use_builtin_tools = is_note_chat or (
+    widget_context = completion_context(request)
+    use_builtin_tools = widget_context is None and (is_note_chat or (
         bool(metadata.get('session_id'))
         and metadata.get('params', {}).get('function_calling') != 'legacy'
         and (model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('builtin_tools', True)
-    )
+    ))
     metadata['include_file_context'] = bool(
         chat and chat.user_id == user.id and payload_tools is None and use_builtin_tools
     )
@@ -2210,7 +2211,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         '__event_call__': event_caller,
         '__user__': user.model_dump() if isinstance(user, UserModel) else {},
         '__metadata__': metadata,
-        '__oauth_token__': await get_system_oauth_token(request, user),
+        '__oauth_token__': await get_system_oauth_token(request, user) if widget_context is None else None,
         '__request__': request,
         '__model__': model,
         '__chat_id__': metadata.get('chat_id'),
@@ -3123,6 +3124,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, *, req
         ):
             return params, 'Error: tool call was not approved.', tool, tool_type, direct_tool
 
+        widget_context = completion_context(request) if request is not None else None
         if request is not None:
             authorize_tool(request, tool, name)
 
@@ -3145,7 +3147,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, *, req
         else:
             function = await get_updated_tool_function(
                 function=tool['callable'],
-                extra_params={
+                extra_params={} if widget_context is not None else {
                     '__messages__': form_data.get('messages', []),
                     '__files__': metadata.get('files') or [],
                 },
@@ -4136,7 +4138,7 @@ async def streaming_chat_response_handler(response, ctx):
         '__event_call__': event_caller,
         '__user__': user.model_dump() if isinstance(user, UserModel) else {},
         '__metadata__': metadata,
-        '__oauth_token__': await get_system_oauth_token(request, user),
+        '__oauth_token__': await get_system_oauth_token(request, user) if completion_context(request) is None else None,
         '__request__': request,
         '__model__': model,
         '__chat_id__': metadata.get('chat_id'),

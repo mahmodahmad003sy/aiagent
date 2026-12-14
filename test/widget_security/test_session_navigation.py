@@ -48,7 +48,7 @@ class SessionNavigationTest(unittest.TestCase):
                 body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 requests.append((path, body))
                 if path.endswith('/chat'):
-                    self.reply(b'{"session_id":"fixture-tab","content":"First answer"}')
+                    self.reply(b'{"session_id":"fixture-tab","session_capability":"fixture-capability","content":"First answer"}')
                 elif path.endswith('/session/resume'):
                     self.reply(b'{"active":true,"messages":[{"role":"assistant","content":"Fixture replay"}]}')
                 elif path.endswith('/session/end'):
@@ -76,6 +76,12 @@ class SessionNavigationTest(unittest.TestCase):
                     page.locator('.owui-input').fill('Fixture question')
                     page.locator('.owui-send').click()
                     page.get_by_text('First answer', exact=True).wait_for()
+                    page.wait_for_function("navigator.locks.query().then(locks => locks.held.some(lock => lock.name.endsWith(':fixture-tab')))")
+                    with page.expect_popup() as popup_info:
+                        page.evaluate("window.open('/next', 'widget-fixture-duplicate')")
+                    duplicate = popup_info.value
+                    duplicate.wait_for_function("JSON.parse(sessionStorage.getItem('owui_chat_widget_session_fixture')).session_id === null")
+                    duplicate.close()
                     page.goto(origin + '/next')
                     page.get_by_text('Fixture replay', exact=True).wait_for()
                     self.assertTrue(hidden.wait(5), 'Missing page-hide beacon')
@@ -92,6 +98,7 @@ class SessionNavigationTest(unittest.TestCase):
         resumes = [body for path, body in requests if path.endswith('/session/resume')]
         self.assertEqual(len(chats), 1)
         self.assertEqual(resumes, [{'widget_id': 'fixture', 'session_id': 'fixture-tab',
+                                    'session_capability': 'fixture-capability',
                                     'visitor_id': chats[0]['visitor_id']}])
         for path, body in requests:
             if path.endswith('/session/end'):

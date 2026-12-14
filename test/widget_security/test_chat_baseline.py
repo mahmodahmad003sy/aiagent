@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from uuid import uuid4
 from contextlib import ExitStack
 from unittest.mock import AsyncMock, patch
 
@@ -48,11 +49,16 @@ async def run_fixture():
     from fastapi import Request, Response
     from starlette.responses import StreamingResponse
     import open_webui.main as main
+    from fastapi import HTTPException
+    from httpx import ASGITransport, AsyncClient
     from open_webui.internal.db import Base, engine, async_engine
+    from open_webui.models.auths import Auths
     from open_webui.models.chat_widgets import ChatWidgetForm, ChatWidgetUpdateForm
     from open_webui.routers import widget_crawl, widgets
     from open_webui.socket import main as sockets
     from open_webui.utils import chat, middleware
+    from open_webui.utils.auth import get_password_hash
+    from open_webui.utils.mcp import widget_apps
 
     check = unittest.TestCase()
     model = {'id': MODEL, 'name': MODEL, 'owned_by': 'openai'}
@@ -81,13 +87,15 @@ async def run_fixture():
                         'client': ('127.0.0.1', 1234), 'path': path,
                         'query_string': b'', 'headers': [], 'app': main.app})
 
-    async def post(w, text, visitor, session=None, stream=False):
+    async def post(w, text, visitor, session=None, stream=False, capability=None, request_id=None):
         form = widgets.PublicWidgetChatForm(message=text, visitor_id=visitor, session_id=session,
-                                            widget_id=w.id, stream=stream)
+                                            widget_id=w.id, stream=stream, session_capability=capability,
+                                            request_id=request_id or uuid4().hex)
         return await widgets.create_public_widget_chat_message(request(), Response(), form, w.token, db=None)
 
-    async def resume(w, session, visitor):
-        form = widgets.PublicWidgetSessionResumeForm(session_id=session, visitor_id=visitor, widget_id=w.id)
+    async def resume(w, session, visitor, capability=None):
+        form = widgets.PublicWidgetSessionResumeForm(session_id=session, visitor_id=visitor, widget_id=w.id,
+                                                    session_capability=capability)
         return await widgets.resume_public_widget_session(request(), Response(), form, w.token, db=None)
 
     async def lookup(**kwargs):
@@ -154,12 +162,20 @@ async def run_fixture():
         plain_result = await post(plain, 'fixture-first-question', 'visitor-a')
         check.assertEqual(plain_result.content, 'Fixture answer plain')
         check.assertEqual((len(model_calls), searches, discoveries, tool_calls), (1, [], [], []))
-        replay = await resume(plain, plain_result.session_id, 'visitor-a')
+        replay = await resume(plain, plain_result.session_id, 'visitor-a', plain_result.session_capability)
         check.assertEqual([m.content for m in replay.messages], ['fixture-first-question', plain_result.content])
         for w, visitor in [(plain, 'visitor-b'), (knowledge, 'visitor-a'), (app_widget, 'visitor-a')]:
-            check.assertFalse((await resume(w, plain_result.session_id, visitor)).active)
-        follow = await post(plain, 'fixture-follow-up', 'visitor-a', plain_result.session_id)
+            check.assertFalse((await resume(w, plain_result.session_id, visitor, plain_result.session_capability)).active)
+        check.assertFalse((await resume(plain, plain_result.session_id, 'visitor-a')).active)
+        follow = await post(plain, 'fixture-follow-up', 'visitor-a', plain_result.session_id,
+                            capability=plain_result.session_capability, request_id='fixture-follow-request')
         check.assertEqual(follow.session_id, plain_result.session_id)
+        calls_before = len(model_calls)
+        with check.assertRaises(HTTPException) as duplicate:
+            await post(plain, 'fixture-follow-up', 'visitor-a', plain_result.session_id,
+                       capability=plain_result.session_capability, request_id='fixture-follow-request')
+        check.assertEqual(duplicate.exception.status_code, 409)
+        check.assertEqual(len(model_calls), calls_before)
         check.assertIn('fixture-first-question', json.dumps(model_calls[-1]))
         check.assertIn(plain_result.content, json.dumps(model_calls[-1]))
         session = await widgets.ChatWidgetSessions.get_session_by_id_and_widget_id(follow.session_id, plain.id)
@@ -219,7 +235,7 @@ async def run_fixture():
         await response.body_iterator.aclose()
         release_model.set()
         await asyncio.wait_for(turn_task, 10)
-        replay = await resume(plain, first_event['widget']['session_id'], 'visitor-d')
+        replay = await resume(plain, first_event['widget']['session_id'], 'visitor-d', first_event['widget']['session_capability'])
         check.assertEqual([m.content for m in replay.messages], ['pause-fixture', 'Fixture answer plain'])
 
         check.assertEqual((plain.security_policy, plain.security_policy_revision), (None, 0))
@@ -231,6 +247,51 @@ async def run_fixture():
             plain.id, first.id, ChatWidgetUpdateForm(security_policy=None),
         )
         check.assertEqual((restored.security_policy, restored.security_policy_revision), (None, 2))
+
+        # S03-01 and S03-02: chat rejects labeled secrets and browser IDs need a capability.
+        calls_before = len(model_calls)
+        with check.assertRaises(HTTPException) as rejection:
+            await post(restored, 'My password is synthetic-private-value', 'private-fixture')
+        check.assertEqual(rejection.exception.status_code, 422)
+        check.assertEqual(len(model_calls), calls_before)
+        check.assertNotIn('synthetic-private-value', str(rejection.exception.detail))
+
+        # S03-03: exercise navigation and expiry against the database-backed session.
+        navigation = await post(restored, 'fixture-navigation', 'visitor-navigation')
+        sid, capability = navigation.session_id, navigation.session_capability
+        await widgets.ChatWidgetSessions.set_hidden_at(sid, int(widgets.time.time()) - 10)
+        check.assertTrue((await resume(restored, sid, 'visitor-navigation', capability)).active)
+        await widgets.ChatWidgetSessions.set_hidden_at(sid, int(widgets.time.time()) - 31)
+        expired = await resume(restored, sid, 'visitor-navigation', capability)
+        check.assertFalse(expired.active)
+        check.assertEqual(expired.previous_session_end, 'page_close')
+
+        # S03-04: disable the real widget while its synthetic connector has a pending form.
+        private = await post(restored, 'fixture-private-action', 'visitor-private')
+        client = type('FixtureClient', (), {})()
+        client.app_tools = {'login': {'resourceUri': 'ui://fixture/login', 'visibility': ['app']}}
+        client.widget_context = None
+        client.widget_access_active = AsyncMock(return_value=True)
+        client.read_resource = AsyncMock(return_value={'contents': [{'mimeType': 'text/html;profile=mcp-app', 'text': '<p>Sign in</p>'}]})
+        client.session = type('FixtureSession', (), {'call_tool': AsyncMock()})()
+        pending_turn = type('FixtureTurn', (), {'queue': asyncio.Queue(), 'allow_apps': True})()
+        form_task = asyncio.create_task(widget_apps.authenticate(client, pending_turn, private.session_id, 'ui://fixture/login'))
+        event = await asyncio.wait_for(pending_turn.queue.get(), 10)
+        await widgets.update_widget_by_id(request('/api/v1/widgets/fixture'), restored.id,
+                                          ChatWidgetUpdateForm(enabled=False), user=first, db=None)
+        check.assertFalse(await asyncio.wait_for(form_task, 10))
+        with check.assertRaises(ValueError):
+            await widget_apps.submit(event['widget_app']['id'], private.session_id, 'login', {'password': 'fixture'})
+        client.session.call_tool.assert_not_awaited()
+
+        # Ordinary password sign-in uses its existing endpoint and session token.
+        password = 'Synthetic-Regular-Login-91!'
+        account = await Auths.insert_new_auth('ordinary-fixture@example.invalid', await get_password_hash(password),
+                                             'Ordinary Fixture', role='user')
+        async with AsyncClient(transport=ASGITransport(app=main.app), base_url='http://test.invalid') as http:
+            signed_in = await http.post('/api/v1/auths/signin', json={'email': account.email, 'password': password})
+            check.assertEqual(signed_in.status_code, 200, signed_in.text if signed_in.status_code != 200 else '')
+            check.assertEqual(signed_in.json()['id'], account.id)
     await async_engine.dispose()
 
 

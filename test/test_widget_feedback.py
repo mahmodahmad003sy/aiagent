@@ -42,7 +42,10 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
                     self.ns)
         self.widget = SimpleNamespace(id='widget')
         self.session = SimpleNamespace(id='session', visitor_id='visitor')
+        async def resolve_session(request, widget, owner, session_id, visitor_id, db, **kwargs):
+            return (self.session, None) if visitor_id == self.session.visitor_id else (None, 'visitor_mismatch')
         self.ns.update(_get_public_widget=AsyncMock(return_value=(self.widget, None)),
+                       _resolve_public_session=resolve_session,
                        ChatWidgets=SimpleNamespace(get_widget_for_user=AsyncMock(return_value=self.widget)),
                        ChatWidgetSessions=SimpleNamespace(get_session_by_id_and_widget_id=AsyncMock(return_value=self.session)))
         definitions('backend/open_webui/routers/widgets.py',

@@ -8,8 +8,11 @@ import re
 import secrets
 import time
 
+from open_webui.utils.widget_security.credentials import is_credential_tool
+from open_webui.utils.widget_security.identity import PRIVATE_SIGN_IN_REQUIRED, scoped_visitor_id
+
 _apps = {}
-TTL = 3600
+TTL = 300
 
 
 def is_app_bridge(tool):
@@ -47,7 +50,8 @@ def register_result(result, tool_id, session_id, turn):
     if len(_apps) >= 1024:
         return 'Too many active apps. Please try again later.'
     app_id = secrets.token_urlsafe(32)
-    _apps[app_id] = dict(tool_id=tool_id, session_id=session_id, expires=now + TTL)
+    _apps[app_id] = dict(tool_id=tool_id, session_id=session_id, expires=now + TTL,
+                         turn_id=getattr(turn, 'message_id', None), requests=set())
     turn.queue.put_nowait({'widget_bridge_app': {'id': app_id, 'html': html,
         'csp': ((config.get('hostCapabilities') or {}).get('sandbox') or {}).get('csp', {}),
         'toolInput': config.get('toolInput', {}), 'toolResult': config.get('toolResult', {})}})
@@ -61,6 +65,41 @@ def get_app(app_id, session_id):
     return app
 
 
+def claim_request(app, request_id):
+    requests = app['requests']
+    if not request_id or request_id in requests or len(requests) >= 128:
+        raise ValueError('This app request is unavailable')
+    requests.add(request_id)
+
+
+def revoke_session(session_id, *, turn_id=None):
+    for app_id, app in list(_apps.items()):
+        if app['session_id'] == session_id and (turn_id is None or app.get('turn_id') == turn_id):
+            for task in app.get('tasks', ()):
+                task.cancel()
+            _apps.pop(app_id, None)
+
+
+def bridge_session_identity(request, tool_id, session_id):
+    from starlette.requests import Request
+
+    subject = scoped_visitor_id(session_id, f'bridge:{tool_id}')
+    scope = {**request.scope, 'headers': [], 'query_string': b'', 'state': {'widget_session_id': subject}}
+    return Request(scope), {'id': subject, 'role': 'visitor'}, subject
+
+
+def accepts_widget_session(module):
+    return getattr(module, 'WIDGET_SESSION_ISOLATED', False) is True
+
+
+def uses_private_credentials(method, arguments):
+    if method != 'tools/call':
+        return False
+    name = arguments.get('name')
+    fields = arguments.get('arguments', {})
+    return isinstance(name, str) and is_credential_tool(name, fields if isinstance(fields, dict) else ())
+
+
 def wrap_bridge(function, request, tool_id, message_id):
     from functools import wraps
     from inspect import isawaitable
@@ -69,6 +108,21 @@ def wrap_bridge(function, request, tool_id, message_id):
     async def call(*args, **kwargs):
         from open_webui.utils.widget_stream import get_widget_turn
         from starlette.responses import HTMLResponse
+
+        context = getattr(request.state, 'widget_security_context', None)
+        if context is not None:
+            from open_webui.utils.widget_sessions import current_widget_session
+
+            widget = await current_widget_session(context)
+            if not widget or not widget.mcp_apps_enabled or tool_id not in widget.mcp_app_tool_ids:
+                return PRIVATE_SIGN_IN_REQUIRED
+            from open_webui.models.users import Users
+            from open_webui.routers.widgets import _ensure_app_bridge_access
+
+            owner = await Users.get_user_by_id(widget.user_id)
+            if not owner or owner.role not in {'admin', 'user'}:
+                return PRIVATE_SIGN_IN_REQUIRED
+            await _ensure_app_bridge_access(request, [tool_id], owner, None)
 
         # Some Workspace bridges emit the HTML separately and return only text.
         # Intercept only this selected bridge's emitter, never arbitrary chat HTML.

@@ -76,11 +76,13 @@ export function mountApp(container, payload, callTool) {
 			(message.method === 'tools/call' ||
 				(payload.bridge && ['resources/read', 'resources/list'].includes(message.method)))
 		) {
+			const requestId = `${typeof message.id}:${message.id}`;
+			if (!['string', 'number'].includes(typeof message.id) || requestId.length > 128) return;
 			try {
 				const result = await callTool(
 					payload.bridge
-						? { name: message.method, arguments: message.params || {} }
-						: message.params
+						? { name: message.method, arguments: message.params || {}, request_id: requestId }
+						: { ...message.params, request_id: requestId }
 				);
 				if (payload.bridge && result.error) send({ id: message.id, error: result.error });
 				else reply(payload.bridge ? result.result : result);

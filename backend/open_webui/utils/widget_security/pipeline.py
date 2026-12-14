@@ -31,6 +31,7 @@ class Reason(StrEnum):
     REQUEST_REJECTED = 'request_rejected'
     TIMEOUT = 'timeout'
     EFFECT_FAILED = 'effect_failed'
+    REMOTE_LOGOUT_FAILED = 'remote_logout_failed'
 
 
 class Destination(StrEnum):

@@ -18,9 +18,12 @@ class PendingApp:
     allowed_tools: set
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=2))
     closed: bool = False
+    requests: set[str] = field(default_factory=set)
+    running: asyncio.Future | None = None
+    turn_id: str | None = None
 
 
-async def submit(app_id, session_id, name, arguments, *, context=None):
+async def submit(app_id, session_id, name, arguments, *, context=None, request_id=None):
     pending = _apps.get(app_id)
     if not pending or pending.closed or pending.session_id != session_id:
         raise ValueError('This sign-in form has closed. Please try your request again.')
@@ -35,6 +38,8 @@ async def submit(app_id, session_id, name, arguments, *, context=None):
             authorize(context, Operation.END_SESSION, pending.session_id, Destination.WIDGET)
         else:
             authorize(context, Operation.EXECUTE, name, Destination.TOOL)
+            if not request_id or request_id in pending.requests or len(pending.requests) >= 32:
+                raise ValueError('This sign-in attempt is unavailable')
     if name == '__cancel__':
         # Mark closed immediately, including while the upstream login is in
         # flight. A successful late login must not resume a cancelled action.
@@ -45,45 +50,76 @@ async def submit(app_id, session_id, name, arguments, *, context=None):
         pending.queue.put_nowait((name, arguments, future))
     except asyncio.QueueFull:
         raise ValueError('Please wait for the current sign-in attempt.') from None
-    return await asyncio.wait_for(future, timeout=60)
+    if request_id:
+        pending.requests.add(request_id)
+    try:
+        return await asyncio.wait_for(future, timeout=60)
+    except (TimeoutError, asyncio.CancelledError):
+        cancel_session(session_id)
+        raise
 
 
 async def authenticate(client, turn, session_id, resource_uri):
     """Serve app calls on the original MCP task, then resume only after success."""
-    allowed = {name for name, meta in client.app_tools.items()
-               if meta.get('resourceUri') == resource_uri and 'app' in meta.get('visibility', ['model', 'app'])}
-    if not allowed:
+    if not isinstance(resource_uri, str) or not resource_uri.startswith('ui://'):
         return False
+    allowed = {name for name, meta in client.app_tools.items()
+               if meta.get('resourceUri') == resource_uri and meta.get('visibility') == ['app']}
+    if not allowed or not await client.widget_access_active():
+        return False
+    if client.widget_context is not None:
+        from open_webui.utils.widget_security.http import authorize
+        from open_webui.utils.widget_security.pipeline import Destination
+        from open_webui.utils.widget_security.policy import Operation
+
+        authorize(client.widget_context, Operation.READ_RESOURCE, resource_uri, Destination.TOOL)
     resource = await client.read_resource(resource_uri)
     html = next((item.get('text') for item in resource.get('contents', [])
                  if item.get('mimeType') == 'text/html;profile=mcp-app'), None)
-    if not html or len(html) > 2_000_000:
+    if (not html or len(html) > 2_000_000 or not getattr(turn, 'allow_apps', True)
+            or not await client.widget_access_active()):
         return False
     app_id = secrets.token_urlsafe(32)
-    pending = PendingApp(session_id, allowed)
+    pending = PendingApp(session_id, allowed, turn_id=getattr(turn, 'message_id', None))
     _apps[app_id] = pending
     turn.queue.put_nowait({'widget_app': {'id': app_id, 'html': html}})
     try:
         async with asyncio.timeout(APP_TIMEOUT):
             while True:
-                name, arguments, future = await pending.queue.get()
+                try:
+                    name, arguments, future = await asyncio.wait_for(pending.queue.get(), timeout=2)
+                except TimeoutError:
+                    if not await client.widget_access_active():
+                        return False
+                    continue
                 if future.cancelled():
+                    arguments.clear()
                     continue
                 if name is None:  # Conversation ended or user cancelled.
                     if not future.done():
                         future.set_result({'cancelled': True})
                     return False
                 try:
+                    if pending.closed or not getattr(turn, 'allow_apps', True) or not await client.widget_access_active():
+                        if not future.done():
+                            future.set_result({'content': [], 'isError': True})
+                        return False
+                    if pending.closed or future.cancelled():
+                        return False
+                    pending.running = future
                     response = await client.session.call_tool(name, arguments)
                     data = response.model_dump(mode='json')
+                    authenticated = not data.get('isError') and (data.get('structuredContent') or {}).get('authenticated') is True
+                    data = {'content': [{'type': 'text', 'text': 'Signed in.' if authenticated else 'Sign-in failed.'}],
+                            'structuredContent': {'authenticated': authenticated}, 'isError': not authenticated}
                 except Exception:
                     data = {'content': [{'type': 'text', 'text': 'Could not connect. Please try again.'}], 'isError': True}
                 finally:
+                    pending.running = None
                     arguments.clear()
-                if not future.done():
-                    future.set_result(data)
-                if pending.closed:
+                if pending.closed or future.cancelled():
                     return False
+                future.set_result(data)
                 if not data.get('isError') and (data.get('structuredContent') or {}).get('authenticated') is True:
                     return True
     except TimeoutError:
@@ -99,10 +135,12 @@ async def authenticate(client, turn, session_id, resource_uri):
         turn.queue.put_nowait({'widget_app_closed': {'id': app_id}})
 
 
-def cancel_session(session_id):
+def cancel_session(session_id, *, turn_id=None):
     for pending in list(_apps.values()):
-        if pending.session_id == session_id:
+        if pending.session_id == session_id and (turn_id is None or pending.turn_id == turn_id):
             pending.closed = True
+            if pending.running and not pending.running.done():
+                pending.running.set_result({'content': [], 'isError': True})
             while not pending.queue.empty():
                 _, arguments, future = pending.queue.get_nowait()
                 arguments.clear()

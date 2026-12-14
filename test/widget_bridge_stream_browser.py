@@ -13,13 +13,13 @@ from test_widget_bridges import bridges
 from test_widget_assets import asset_client
 from urllib.parse import urlsplit
 
-APP = '''<button id="login">Sign in and continue</button><div id="result"></div><script>
+APP = '''<button id="login">Read fixture</button><div id="result"></div><script>
 function send(method,params,id){parent.postMessage({jsonrpc:'2.0',method,params,id},'*')}
 addEventListener('message',e=>{
- if(e.data.id===1)send('ui/notifications/initialized',{});
- if(e.data.id===2)document.getElementById('result').textContent=e.data.result.structuredContent.authenticated?'Signed in':'Failed';
+ if(e.data.id===1){send('ui/notifications/initialized',{});document.querySelector('#login').dataset.ready='true';}
+ if(e.data.id===2)document.getElementById('result').textContent=e.data.result.structuredContent.ok?'Action completed':'Failed';
 });
-document.getElementById('login').onclick=()=>send('tools/call',{name:'odoo_login',arguments:{password:'TEST_PASSWORD'}},2);
+document.getElementById('login').onclick=()=>send('tools/call',{name:'fixture_read',arguments:{item:'PRIVATE_FIXTURE_ARGUMENT'}},2);
 send('ui/initialize',{},1);
 </script>'''
 
@@ -54,16 +54,18 @@ async def main():
                 elif '/public/config' in route.request.url:
                     await route.fulfill(json={'name':'Odoo', 'welcome_message':'Hello', 'theme':{}})
                 elif '/public/chat' in route.request.url:
-                    events = [{'widget': {'session_id':'visitor-session'}}, app_event,
-                              {'widget_final': {'content':'Use the private form to sign in.'}}]
+                    events = [{'widget': {'session_id':'visitor-session', 'session_capability':'fixture-capability'}}, app_event,
+                              {'widget_final': {'content':'Use the app to read the fixture.'}}]
                     await route.fulfill(content_type='text/event-stream', body=''.join('data: '+json.dumps(e)+'\n\n' for e in events)+'data: [DONE]\n\n')
                 elif '/public/bridge/call' in route.request.url:
                     body = route.request.post_data_json
                     assert body['session_id'] == 'visitor-session'
+                    assert body['session_capability'] == 'fixture-capability'
                     assert body['app_id'] == app_event['widget_bridge_app']['id']
                     assert body['name'] == 'tools/call'
+                    assert body['request_id'] == 'number:2'
                     calls.append(body)
-                    await route.fulfill(json={'result':{'content':[], 'structuredContent':{'authenticated':True}}})
+                    await route.fulfill(json={'result':{'content':[], 'structuredContent':{'ok':True}}})
                 else:
                     await route.fulfill(json={})
             await page.route('**/api/v1/widgets/**', api)
@@ -75,11 +77,11 @@ async def main():
             await page.locator('.owui-send').click()
             await page.wait_for_function('!document.querySelector(".owui-send").disabled')
             frame = page.frame_locator('.owui-private-app iframe')
-            await frame.locator('#login').click()
-            await frame.locator('#result').filter(has_text='Signed in').wait_for()
+            await frame.locator('#login[data-ready="true"]').click()
+            await frame.locator('#result').filter(has_text='Action completed').wait_for()
             assert len(calls) == 1
             assert asset_requests == ['/api/v1/widgets/public/embed.js', '/api/v1/widgets/public/markdown.js']
-            assert 'TEST_PASSWORD' not in await page.locator('.owui-messages').inner_text()
+            assert 'PRIVATE_FIXTURE_ARGUMENT' not in await page.locator('.owui-messages').inner_text()
             assert await page.locator('.owui-private-app iframe').count() == 1
             await page.locator('.owui-new-chat').click()
             await page.wait_for_function('document.querySelectorAll(".owui-private-app iframe").length===0')

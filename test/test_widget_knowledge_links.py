@@ -68,12 +68,14 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
 
 class SourceTests(unittest.TestCase):
     def setUp(self):
-        self.ns=isolated('backend/open_webui/utils/widget_stream.py', {'get_output_text': lambda output: output or ''})
+        self.ns=isolated('backend/open_webui/utils/widget_stream.py', {'get_output_text': lambda output: output or '',
+                                                                   'safe_widget_text': lambda text: text})
         self.turn=self.ns['WidgetTurn']('message')
     def test_source_links_are_in_final_stream_and_persisted_content(self):
         self.turn.handle_event({'type':'source','data':{'source':{'name':'Product'},'metadata':[{'source_url':'https://example.com/product?id=9'}]}})
         self.turn.handle_event({'type':'chat:completion','data':{'done':True,'output':'The price is 25.'}})
         self.assertIn('[Product](<https://example.com/product?id=9>)',self.turn.content)
+        self.assertEqual(self.turn.queue.get_nowait()['choices'][0]['delta']['content'], self.turn.content)
         self.assertEqual(self.turn.queue.get_nowait()['widget_final']['content'],self.turn.content)
     def test_no_fabricated_links_and_unsafe_urls_rejected(self):
         self.turn.add_source({'source':{'url':'javascript:alert(1)'}})

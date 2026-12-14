@@ -2,11 +2,13 @@ import asyncio
 import importlib.util
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 import unittest
 from starlette.responses import HTMLResponse
 
 path = Path(__file__).resolve().parents[1] / 'backend/open_webui/utils/mcp/widget_bridges.py'
+sys.path.insert(0, str(path.parents[3]))
 spec = importlib.util.spec_from_file_location('widget_bridges', path)
 bridges = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridges)
@@ -90,7 +92,6 @@ class MigrationTests(unittest.TestCase):
 class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
     async def test_session_selection_and_method_authorization(self):
         import ast
-        import sys
         import time
         from unittest.mock import AsyncMock, patch
         from fastapi import APIRouter, Depends, HTTPException, Request
@@ -98,8 +99,6 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
         from sqlalchemy.ext.asyncio import AsyncSession
         from starlette.responses import Response
         from typing import Optional
-        sys.path.insert(0, str(path.parents[3]))
-        self.addCleanup(sys.path.remove, str(path.parents[3]))
         from open_webui.utils.widget_security.context import Actor
         from open_webui.utils.widget_security.http import authorize, bind_context, record_effect
         from open_webui.utils.widget_security.pipeline import Destination, Reason
@@ -114,25 +113,31 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
         session = SimpleNamespace(id='session', widget_id='widget', chat_id='private-chat', ended_at=None,
                                   visitor_id='visitor', hidden_at=None)
         authorize_bridge = AsyncMock()
-        module = SimpleNamespace(Valves=lambda **kw: kw, _handle_app_request=AsyncMock(return_value={'result': {}}))
+        module = SimpleNamespace(Valves=lambda **kw: kw, _handle_app_request=AsyncMock(return_value={'result': {}}),
+                                 WIDGET_SESSION_ISOLATED=True)
+        async def resolve_session(request, widget, owner, session_id, visitor_id, db, **kwargs):
+            return (session, None) if visitor_id == session.visitor_id else (None, 'visitor_mismatch')
+        async def await_app_request(request, task):
+            return await task
         ns = dict(locals(), asyncio=asyncio, router=APIRouter(), get_async_session=lambda: None,
                   _ensure_public_request_size=lambda r: None, PUBLIC_WIDGET_REQUEST_BODY_LIMIT=10000,
                   _get_public_widget=AsyncMock(return_value=(widget, owner)),
-                  _set_public_cors_headers=lambda *a: None, _set_owner_token=lambda *a: None,
-                  ChatWidgetSessions=SimpleNamespace(get_session_by_id_and_widget_id=AsyncMock(return_value=session)),
-                  is_hidden_past_grace=lambda value: False, _ensure_public_rate_limit=AsyncMock(),
+                  _set_public_cors_headers=lambda *a: None, _resolve_public_session=resolve_session,
+                  current_widget_session=AsyncMock(return_value=widget), _ensure_public_rate_limit=AsyncMock(),
+                  _await_app_request=await_app_request,
                   _ensure_app_bridge_access=authorize_bridge)
         exec(compile(tree, '<widget endpoint>', 'exec'), ns)
-        bridges._apps['capability'] = dict(session_id='session', tool_id='bridge', expires=float('inf'))
+        bridges._apps['capability'] = dict(session_id='session', tool_id='bridge', expires=float('inf'), requests=set())
         body = dict(widget_id='widget', session_id='session', visitor_id='visitor',
-                    app_id='capability', name='tools/call', arguments={'name': 'refresh'})
-        request = SimpleNamespace(body=AsyncMock(side_effect=lambda: json.dumps(body).encode()), state=SimpleNamespace())
+                    app_id='capability', name='tools/call', arguments={'name': 'refresh'}, request_id='fixture-action')
+        request = SimpleNamespace(body=AsyncMock(side_effect=lambda: json.dumps(body).encode()), state=SimpleNamespace(),
+                                  scope={'type': 'http'})
         mocks = {'open_webui.utils.mcp.widget_bridges': bridges,
                  'open_webui.utils.plugin': SimpleNamespace(get_tool_module_from_cache=AsyncMock(return_value=(module, None))),
                  'open_webui.models.tools': SimpleNamespace(Tools=SimpleNamespace(get_tool_valves_by_id=AsyncMock(return_value={}))) }
         async def call():
             return await ns['widget_bridge_call'](request, Response(), token=None, db=None)
-        with patch.dict(sys.modules, mocks):
+        with patch.dict(sys.modules, mocks), patch('open_webui.utils.widget_security.identity._key', return_value=b'fixture-key'):
             self.assertEqual(await call(), {'result': {}})
             authorize_bridge.assert_awaited_once()
             for key, value, code in [('visitor_id', 'intruder', 403), ('app_id', 'unknown', 409), ('name', 'admin/delete', 400)]:

@@ -60,8 +60,17 @@ async def get_openai_connection(url_idx: int) -> tuple[str, str]:
     return base_urls[url_idx], api_keys[url_idx]
 
 
+def _pipeline_identity(request, user, url):
+    context = getattr(request.state, 'widget_security_context', None)
+    if context is not None and context.session_id:
+        from open_webui.utils.widget_security.identity import scoped_visitor_id
+
+        return {'id': scoped_visitor_id(context.session_id, f'pipeline:{url}'),
+                'email': '', 'name': 'Widget visitor', 'role': 'visitor'}
+    return {'id': user.id, 'email': user.email, 'name': user.name, 'role': user.role}
+
+
 async def process_pipeline_inlet_filter(request, payload, user, models):
-    user = {'id': user.id, 'email': user.email, 'name': user.name, 'role': user.role}
     model_id = payload['model']
     sorted_filters = get_sorted_filters(model_id, models)
     model = models[model_id]
@@ -88,7 +97,7 @@ async def process_pipeline_inlet_filter(request, payload, user, models):
 
             headers = {'Authorization': f'Bearer {key}'}
             request_data = {
-                'user': user,
+                'user': _pipeline_identity(request, user, url),
                 'body': payload,
             }
 
@@ -127,7 +136,6 @@ async def process_pipeline_inlet_filter(request, payload, user, models):
 
 
 async def process_pipeline_outlet_filter(request, payload, user, models):
-    user = {'id': user.id, 'email': user.email, 'name': user.name, 'role': user.role}
     model_id = payload['model']
     sorted_filters = get_sorted_filters(model_id, models)
     model = models[model_id]
@@ -154,7 +162,7 @@ async def process_pipeline_outlet_filter(request, payload, user, models):
 
             headers = {'Authorization': f'Bearer {key}'}
             request_data = {
-                'user': user,
+                'user': _pipeline_identity(request, user, url),
                 'body': payload,
             }
 

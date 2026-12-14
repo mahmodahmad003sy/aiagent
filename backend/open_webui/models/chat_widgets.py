@@ -10,9 +10,10 @@ from urllib.parse import urlparse
 from typing import Any, Literal, Optional
 
 from open_webui.internal.db import Base, get_async_db_context
+from open_webui.utils.widget_security.identity import canonical_origin
 from open_webui.utils.widget_security.policy import PolicyOverride
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import JSON, BigInteger, Boolean, Column, ForeignKey, Index, Text, delete, select
+from sqlalchemy import JSON, BigInteger, Boolean, Column, ForeignKey, Index, Text, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -25,6 +26,13 @@ def normalize_allowed_domains(value: list[str] | None) -> list[str]:
     for domain in value or []:
         candidate = domain.strip().lower()
         if not candidate:
+            continue
+        if '://' in candidate:
+            origin = canonical_origin(candidate)
+            if not origin:
+                raise ValueError(f'Invalid allowed origin: {domain}')
+            if origin not in domains:
+                domains.append(origin)
             continue
 
         parsed = urlparse(candidate if '://' in candidate else f'//{candidate}', scheme='https')
@@ -187,6 +195,7 @@ class ChatWidget(Base):
     debug_logs = Column(Boolean, nullable=False, default=False)
     security_policy = Column(JSON(none_as_null=True), nullable=True)
     security_policy_revision = Column(BigInteger, nullable=False, default=0, server_default='0')
+    session_epoch = Column(BigInteger, nullable=False, default=0, server_default='0')
     created_at = Column(BigInteger, nullable=False, index=True)
     updated_at = Column(BigInteger, nullable=False, index=True)
 
@@ -202,6 +211,7 @@ class ChatWidgetSession(Base):
     id = Column(Text, primary_key=True, unique=True)
     widget_id = Column(Text, ForeignKey('chat_widget.id', ondelete='CASCADE'), nullable=False, index=True)
     visitor_id = Column(Text, nullable=False, index=True)
+    session_epoch = Column(BigInteger, nullable=False, default=0, server_default='0')
     title = Column(Text, nullable=True)
     model_id = Column(Text, nullable=True, index=True)
     message_count = Column(BigInteger, nullable=False, default=0)
@@ -268,6 +278,7 @@ class ChatWidgetModel(BaseModel):
     debug_logs: bool = False
     security_policy: PolicyOverride | None = None
     security_policy_revision: int = 0
+    session_epoch: int = Field(default=0, exclude=True)
     created_at: int
     updated_at: int
 
@@ -298,6 +309,7 @@ class ChatWidgetSessionModel(BaseModel):
     id: str
     widget_id: str
     visitor_id: str
+    session_epoch: int = Field(default=0, exclude=True)
     title: Optional[str] = None
     model_id: Optional[str] = None
     message_count: int = 0
@@ -393,6 +405,7 @@ class ChatWidgetUpdateForm(BaseModel):
 
 class ChatWidgetSessionForm(BaseModel):
     visitor_id: str
+    session_epoch: int = 0
     title: Optional[str] = None
     model_id: Optional[str] = None
     model_config = ConfigDict(extra='forbid')
@@ -486,6 +499,10 @@ class ChatWidgetTable:
                 return None
 
             data = form_data.model_dump(mode='json', exclude_unset=True)
+            scope_fields = {'enabled', 'model_id', 'allowed_domains', 'mcp_enabled', 'mcp_tool_ids',
+                            'mcp_apps_enabled', 'mcp_app_tool_ids', 'security_policy'}
+            if any(key in scope_fields and value != getattr(widget, key) for key, value in data.items()):
+                widget.session_epoch = ChatWidget.session_epoch + 1
             if 'security_policy' in data:
                 # Increment in SQL so concurrent writers cannot publish distinct policies at the same revision.
                 widget.security_policy_revision = ChatWidget.security_policy_revision + 1
@@ -510,6 +527,7 @@ class ChatWidgetTable:
                 return None
 
             widget.token = generate_widget_token()
+            widget.session_epoch = ChatWidget.session_epoch + 1
             widget.updated_at = int(time.time())
 
             await db.commit()
@@ -618,31 +636,42 @@ class ChatWidgetSessionTable:
         id: str,
         reason: str,
         db: Optional[AsyncSession] = None,
+        *,
+        expected_hidden_at: int | None = None,
     ) -> bool:
         """Close a widget conversation for good. Returns False if it was already ended or is missing."""
         async with get_async_db_context(db) as db:
-            session = await db.get(ChatWidgetSession, id)
-            if not session or session.ended_at:
-                return False
             now = int(time.time())
-            session.ended_at = now
-            session.end_reason = reason
-            session.updated_at = now
+            query = update(ChatWidgetSession).where(ChatWidgetSession.id == id, ChatWidgetSession.ended_at.is_(None))
+            if expected_hidden_at is not None:
+                query = query.where(ChatWidgetSession.hidden_at == expected_hidden_at)
+            result = await db.execute(query.values(ended_at=now, end_reason=reason, updated_at=now))
             await db.commit()
-            return True
+            return result.rowcount == 1
+
+    async def get_live_sessions(self, widget_id: str, *, before_epoch: int | None = None) -> list[ChatWidgetSessionModel]:
+        async with get_async_db_context() as db:
+            query = select(ChatWidgetSession).where(ChatWidgetSession.widget_id == widget_id, ChatWidgetSession.ended_at.is_(None))
+            if before_epoch is not None:
+                query = query.where(ChatWidgetSession.session_epoch < before_epoch)
+            rows = await db.scalars(query)
+            return [ChatWidgetSessionModel.model_validate(row) for row in rows]
 
     async def set_hidden_at(
         self,
         id: str,
         hidden_at: Optional[int],
         db: Optional[AsyncSession] = None,
-    ) -> None:
+        *,
+        expected_hidden_at: int | None = None,
+    ) -> bool:
         async with get_async_db_context(db) as db:
-            session = await db.get(ChatWidgetSession, id)
-            if not session or session.ended_at:
-                return
-            session.hidden_at = hidden_at
+            query = update(ChatWidgetSession).where(ChatWidgetSession.id == id, ChatWidgetSession.ended_at.is_(None))
+            if expected_hidden_at is not None or hidden_at is not None:
+                query = query.where(ChatWidgetSession.hidden_at == expected_hidden_at)
+            result = await db.execute(query.values(hidden_at=hidden_at))
             await db.commit()
+            return result.rowcount == 1
 
     async def delete_session_by_id_and_widget_id(
         self,
@@ -668,17 +697,24 @@ class ChatWidgetSessionTable:
 
 
 class ChatWidgetMessageTable:
+    async def get_message_by_id(self, message_id: str, db: Optional[AsyncSession] = None) -> ChatWidgetMessageModel | None:
+        async with get_async_db_context(db) as db:
+            message = await db.get(ChatWidgetMessage, message_id)
+            return ChatWidgetMessageModel.model_validate(message) if message else None
+
     async def insert_new_message(
         self,
         session_id: str,
         widget_id: str,
         form_data: ChatWidgetMessageForm,
         db: Optional[AsyncSession] = None,
+        *,
+        message_id: Optional[str] = None,
     ) -> ChatWidgetMessageModel:
         async with get_async_db_context(db) as db:
             now = int(time.time())
             message = ChatWidgetMessage(
-                id=str(uuid.uuid4()),
+                id=message_id or str(uuid.uuid4()),
                 session_id=session_id,
                 widget_id=widget_id,
                 created_at=now,

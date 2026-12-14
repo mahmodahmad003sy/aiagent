@@ -8,6 +8,7 @@ from typing import Optional
 from urllib.parse import urlsplit, quote
 
 from open_webui.utils.misc import get_output_text
+from open_webui.utils.widget_security.credentials import safe_widget_text
 
 WIDGET_ERROR_MESSAGE = 'The assistant could not respond. Please try again.'
 
@@ -23,12 +24,18 @@ class WidgetTurn:
         self.error: Optional[str] = None
         self.usage: Optional[dict] = None
         self.sources: dict[str, str] = {}
+        self.session_id: str | None = None
+        self.task: asyncio.Task | None = None
+        self.revoked = False
 
     @property
     def content(self) -> str:
         text = self.final_text if self.final_text is not None else ''.join(self.text_parts)
         if not text or self.error:
             return text
+        safe = safe_widget_text(text)
+        if safe != text:
+            return safe
         links = []
         for url, title in self.sources.items():
             if url in text:
@@ -58,6 +65,8 @@ class WidgetTurn:
             self.sources[url] = str(title)
 
     def handle_event(self, event: dict) -> None:
+        if self.revoked:
+            return
         event_type = event.get('type')
         data = event.get('data') or {}
         if not isinstance(data, dict):
@@ -73,7 +82,6 @@ class WidgetTurn:
             data_type = data.get('type')
             if data_type == 'response.output_text.delta' and isinstance(data.get('delta'), str):
                 self.text_parts.append(data['delta'])
-                self.queue.put_nowait({'choices': [{'delta': {'content': data['delta']}}]})
             elif data_type == 'response.output_item.added':
                 item = data.get('item') or {}
                 if item.get('type') == 'function_call':
@@ -94,6 +102,8 @@ class WidgetTurn:
                 self.usage = data['usage']
             if data.get('done'):
                 self.final_text = get_output_text(data.get('output')) or ''.join(self.text_parts)
+                if self.content:
+                    self.queue.put_nowait({'choices': [{'delta': {'content': self.content}}]})
                 self.queue.put_nowait({'widget_final': {'content': self.content}})
 
 
@@ -109,6 +119,18 @@ def unregister_widget_turn(message_id: str) -> None:
 
 def get_widget_turn(message_id):
     return _turns.get(message_id)
+
+
+def cancel_session_turns(session_id: str):
+    for turn in list(_turns.values()):
+        if turn.session_id != session_id:
+            continue
+        turn.revoked = True
+        turn.allow_apps = False
+        while not turn.queue.empty():
+            turn.queue.get_nowait()
+        if turn.task and turn.task is not asyncio.current_task():
+            turn.task.cancel()
 
 
 def publish_widget_event(message_id: Optional[str], event: dict) -> None:

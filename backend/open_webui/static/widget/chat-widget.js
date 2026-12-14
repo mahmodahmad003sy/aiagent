@@ -37,6 +37,9 @@
 	var state = loadState();
 	var tabState = loadTabState();
 	var sessionId = null;
+	var sessionCapability = null;
+	var tabLease = Promise.resolve(true);
+	var releaseTabLease = null;
 	var isResuming = false;
 	var config = null;
 	var configPromise = null;
@@ -105,10 +108,17 @@
 	// resumes it, a reload ends it at once, and if nothing comes back the tab was closed.
 	window.addEventListener('pagehide', function () {
 		if (sessionId) sendSessionEvent(sessionId, 'page_hide');
+		if (releaseTabLease) releaseTabLease();
 	});
 	window.addEventListener('pageshow', function (event) {
 		// Restored from the back/forward cache: cancel the pending end and keep the chat on screen.
-		if (event.persisted && sessionId) resumeSession(false);
+		if (event.persisted && sessionId) {
+			tabLease = claimTabLease(sessionId);
+			tabLease.then(function (owned) {
+				if (owned) resumeSession(false);
+				else resetConversation('duplicate_tab');
+			});
+		}
 	});
 	document.addEventListener('keydown', function (event) {
 		if (event.key === 'Escape' && isOpen) setOpen(false);
@@ -135,22 +145,44 @@
 
 	function startup() {
 		var stored = tabState.session_id || null;
-		if (stored && navigationType() === 'reload') {
-			// A reload always starts a new chat (and a new tool login).
-			sendSessionEvent(stored, 'page_reload');
-			debugLog('session.end', { session: shortId(stored), reason: 'page_reload' });
-			stored = null;
-			saveTabState();
-		}
 		var configReady = loadConfig();
-		if (stored) {
-			sessionId = stored;
+		if (stored && tabState.session_capability) {
 			isResuming = true;
-			if (tabState.open) setOpen(true, true);
-			configReady.then(function () {
+			tabLease = claimTabLease(stored);
+			Promise.all([configReady, tabLease]).then(function (results) {
+				if (!results[1]) {
+					isResuming = false;
+					resetConversation('duplicate_tab');
+					setInputEnabled(isReady);
+					return;
+				}
+				sessionId = stored;
+				sessionCapability = tabState.session_capability;
+				if (navigationType() === 'reload') {
+					endSession('page_reload');
+					isResuming = false;
+					setInputEnabled(isReady);
+					return;
+				}
+				if (tabState.open) setOpen(true, true);
 				resumeSession(true);
 			});
+		} else if (stored) {
+			saveTabState();
 		}
+	}
+
+	function claimTabLease(id) {
+		if (!navigator.locks || !navigator.locks.request) return Promise.resolve(false);
+		return new Promise(function (resolve) {
+			navigator.locks.request(tabKey + ':' + id, { ifAvailable: true }, function (lock) {
+				if (!lock) return resolve(false);
+				return new Promise(function (release) {
+					releaseTabLease = release;
+					resolve(true);
+				});
+			}).catch(function () { resolve(false); });
+		});
 	}
 
 	function navigationType() {
@@ -184,7 +216,7 @@
 		try {
 			window.sessionStorage.setItem(
 				tabKey,
-				JSON.stringify({ session_id: sessionId, open: isOpen })
+				JSON.stringify({ session_id: sessionId, session_capability: navigator.locks ? sessionCapability : null, open: isOpen })
 			);
 		} catch (error) {
 			// Without sessionStorage the chat lasts for this page only.
@@ -245,9 +277,20 @@
 	}
 
 	function setSession(id, info) {
-		if (!id || id === sessionId) return;
+		if (!id) return;
+		if (id === sessionId) {
+			if (info && info.session_capability) {
+				sessionCapability = info.session_capability;
+				saveTabState();
+			}
+			return;
+		}
 		var previous = sessionId;
+		if (releaseTabLease) releaseTabLease();
 		sessionId = id;
+		sessionCapability = info && info.session_capability || null;
+		// Browsers without Web Locks can use the current page but cannot restore a copied grant.
+		tabLease = navigator.locks ? claimTabLease(id) : Promise.resolve(true);
 		saveTabState();
 		var previousEnd = info && info.previous_session_end;
 		if (previous && previousEnd) {
@@ -265,10 +308,12 @@
 	function endSession(reason) {
 		if (!sessionId) return;
 		var ending = sessionId;
+		sendSessionEvent(ending, reason);
+		if (releaseTabLease) releaseTabLease();
 		sessionId = null;
+		sessionCapability = null;
 		saveTabState();
 		debugLog('session.end', { session: shortId(ending), reason: reason });
-		sendSessionEvent(ending, reason);
 	}
 
 	// reason "page_hide" only starts the server's grace period; any other reason ends the chat.
@@ -279,6 +324,7 @@
 		var body = JSON.stringify({
 			widget_id: widgetId,
 			session_id: id,
+			session_capability: sessionCapability,
 			visitor_id: state.visitor_id,
 			reason: reason
 		});
@@ -305,7 +351,9 @@
 	}
 
 	function resetConversation(reason) {
+		if (releaseTabLease) releaseTabLease();
 		sessionId = null;
+		sessionCapability = null;
 		saveTabState();
 		renderMessages([]);
 		debugLog('chat.reset', { reason: reason });
@@ -343,6 +391,7 @@
 			body: JSON.stringify({
 				widget_id: widgetId,
 				session_id: resuming,
+				session_capability: sessionCapability,
 				visitor_id: state.visitor_id
 			})
 		})
@@ -364,6 +413,7 @@
 					return;
 				}
 				var list = data.messages || [];
+				setSession(resuming, data);
 				if (render) renderMessages(list);
 				debugLog('session.resumed', { session: shortId(resuming), messages: list.length });
 			})
@@ -498,8 +548,6 @@
 
 		input.value = '';
 		resizeInput();
-		var userMessage = addMessage('user', text, { quiet: true });
-
 		var assistant = addMessage('assistant', '', { streaming: true, quiet: true });
 		isSending = true;
 		root.classList.add('owui-sending');
@@ -519,12 +567,20 @@
 				widget_id: widgetId,
 				visitor_id: state.visitor_id,
 				session_id: sessionId,
+				session_capability: sessionCapability,
+				request_id: cryptoRandomId(),
 				message: text,
 				stream: true
 			})
 		})
 			.then(function (response) {
+				if (response.status === 422) {
+					setMessageText(assistant, 'Keep passwords and verification codes in the private sign-in form, if available.');
+					return;
+				}
 				if (!response.ok) throw new Error('Message failed (' + response.status + ')');
+				var userMessage = addMessage('user', text, { quiet: true });
+				messages.insertBefore(userMessage, assistant);
 				var contentType = response.headers.get('content-type') || '';
 				if (contentType.indexOf('text/event-stream') !== -1 && response.body) {
 					return readStream(response, assistant, userMessage);
@@ -569,18 +625,25 @@
             container.textContent = 'The sign-in form could not load. Please reload the page and try again.';
             return function () { container.remove(); };
         }
+        var appSession = sessionId;
+        var controller = new AbortController();
         var dispose = window.OpenWebUIWidgetMarkdown.mountApp(container, payload, function (params) {
-            return fetch(apiBase + (payload.bridge ? '/api/v1/widgets/public/bridge/call' : '/api/v1/widgets/public/app/call'), {
+            return tabLease.then(function (owned) {
+                if (!owned || !sessionCapability || sessionId !== appSession) throw new Error('Sign-in unavailable');
+                return fetch(apiBase + (payload.bridge ? '/api/v1/widgets/public/bridge/call' : '/api/v1/widgets/public/app/call'), {
                 method: 'POST', headers: {'Content-Type': 'application/json', 'X-Widget-Token': token},
+                signal: controller.signal,
                 body: JSON.stringify({widget_id: widgetId, session_id: sessionId, visitor_id: state.visitor_id,
+                    session_capability: sessionCapability, request_id: params.request_id,
                     app_id: payload.id, name: params.name, arguments: params.arguments || {}})
-            }).then(function (response) {
-                if (!response.ok) throw new Error('Sign-in unavailable');
-                return response.json();
+                }).then(function (response) {
+                    if (!response.ok) throw new Error('Sign-in unavailable');
+                    return response.json();
+                });
             });
         });
         scrollMessages();
-        return function () { dispose(); container.remove(); };
+        return function () { controller.abort(); dispose(); container.remove(); };
     }
 
 	function readStream(response, assistant, userMessage) {
@@ -801,6 +864,7 @@
 				body: JSON.stringify({
 					widget_id: widgetId,
 					session_id: conversationId,
+					session_capability: sessionCapability,
 					visitor_id: state.visitor_id,
 					message_id: messageId,
 					vote: nextVote,

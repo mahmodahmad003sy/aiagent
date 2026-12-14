@@ -17,6 +17,7 @@ spec.loader.exec_module(apps)
 class WidgetAppTests(unittest.IsolatedAsyncioTestCase):
     def make_client(self):
         return SimpleNamespace(app_tools={'odoo_login': {'resourceUri': 'ui://login', 'visibility': ['app']}},
+            widget_context=None, widget_access_active=AsyncMock(return_value=True),
             read_resource=AsyncMock(return_value={'contents': [{'mimeType': 'text/html;profile=mcp-app', 'text': '<html>Login</html>'}]}),
             session=SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(model_dump=lambda **kw:
                 {'content': [], 'structuredContent': {'authenticated': True}}))))

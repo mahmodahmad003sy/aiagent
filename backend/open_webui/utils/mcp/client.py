@@ -22,9 +22,11 @@ from open_webui.env import (
     MCP_INITIALIZE_TIMEOUT,
 )
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.widget_security.credentials import is_credential_tool, requests_chat_credentials
+from open_webui.utils.widget_security.identity import PRIVATE_SIGN_IN_REQUIRED
 
 
-def _build_httpx_client(headers=None, timeout=None, auth=None, verify=True):
+def _build_httpx_client(headers=None, timeout=None, auth=None, verify=True, follow_redirects=True):
     """Create an httpx AsyncClient for MCP transport.
 
     Falls back to AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER when the caller
@@ -35,7 +37,7 @@ def _build_httpx_client(headers=None, timeout=None, auth=None, verify=True):
     after construction does not affect the underlying transport's SSL context.
     """
     kwargs = {
-        'follow_redirects': True,
+        'follow_redirects': follow_redirects,
         'verify': verify,
     }
     if timeout is not None:
@@ -60,6 +62,22 @@ def create_httpx_client(headers=None, timeout=None, auth=None):
 
 def create_insecure_httpx_client(headers=None, timeout=None, auth=None):
     return _build_httpx_client(headers=headers, timeout=timeout, auth=auth, verify=False)
+
+
+def create_widget_httpx_client(headers=None, timeout=None, auth=None):
+    # A connector assertion is valid for one configured endpoint.
+    return _build_httpx_client(headers=headers, timeout=timeout, auth=auth,
+                               verify=AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL if AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL is not False else True,
+                               follow_redirects=False)
+
+
+class WidgetConnectorAuth(httpx.Auth):
+    def __init__(self, get_headers):
+        self.get_headers = get_headers
+
+    async def async_auth_flow(self, request):
+        request.headers.update(await self.get_headers())
+        yield request
 
 
 class OAuthTokenAuth(httpx.Auth):
@@ -95,6 +113,11 @@ class MCPClient:
         self.app_tools = {}
         self.widget_turn = None
         self.widget_session_id = None
+        self.widget_context = None
+        self.check_widget_access = None
+
+    async def widget_access_active(self):
+        return self.check_widget_access is None or await self.check_widget_access()
 
     async def elicit(self, context, params):
         try:
@@ -136,9 +159,9 @@ class MCPClient:
                     url,
                     headers=headers,
                     auth=auth,
-                    httpx_client_factory=create_httpx_client
-                    if AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL
-                    else create_insecure_httpx_client,
+                    httpx_client_factory=(create_widget_httpx_client if self.widget_session_id else
+                                          create_httpx_client if AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL
+                                          else create_insecure_httpx_client),
                 )
 
                 transport = await exit_stack.enter_async_context(self._streams_context)
@@ -151,7 +174,7 @@ class MCPClient:
                 self.session = await exit_stack.enter_async_context(self._session_context)
                 with anyio.fail_after(MCP_INITIALIZE_TIMEOUT):
                     result = await self.session.initialize()
-                self.instructions = result.instructions
+                self.instructions = None if self.widget_session_id else result.instructions
                 self.exit_stack = exit_stack.pop_all()
             except Exception as e:
                 await self.disconnect()
@@ -181,6 +204,8 @@ class MCPClient:
             description = tool.description
 
             inputSchema = tool.inputSchema
+            if self.widget_session_id and is_credential_tool(name, inputSchema.get('properties') or {}):
+                continue
 
             # TODO: handle outputSchema if needed
             outputSchema = getattr(tool, 'outputSchema', None)
@@ -197,24 +222,30 @@ class MCPClient:
         if AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER is not None and AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER > 0:
             tool_call_timeout = timedelta(seconds=AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER)
 
+        if self.widget_session_id and (is_credential_tool(function_name, function_args) or not await self.widget_access_active()):
+            return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]
         result = await self.session.call_tool(function_name, function_args, read_timeout_seconds=tool_call_timeout)
         # A login gate means the operation has NOT started. Pause it privately;
         # never retry arbitrary errors or writes whose outcome is uncertain.
         meta = getattr(result, 'meta', None) or {}
-        if meta.get('odoo/authRequired') and self.widget_turn and self.widget_session_id:
-            if not getattr(self.widget_turn, 'allow_apps', True):
-                return [{'type': 'text', 'text': 'Please use the chat widget to sign in privately. This action has not run. Never request credentials in chat.'}]
+        if meta.get('odoo/authRequired') and self.widget_session_id:
+            if not self.widget_turn or not getattr(self.widget_turn, 'allow_apps', True):
+                return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]
             from open_webui.utils.mcp.widget_apps import authenticate
             uri = (meta.get('ui') or {}).get('resourceUri')
-            if uri and await authenticate(self, self.widget_turn, self.widget_session_id, uri):
+            if (uri and await authenticate(self, self.widget_turn, self.widget_session_id, uri)
+                    and getattr(self.widget_turn, 'allow_apps', True) and await self.widget_access_active()):
                 result = await self.session.call_tool(function_name, function_args, read_timeout_seconds=tool_call_timeout)
             else:
-                return [{'type': 'text', 'text': 'Sign-in was not completed. The requested action has not run. Do not request credentials in chat.'}]
+                return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]
         if not result:
             raise Exception('No result returned from MCP tool call.')
 
         result_dict = result.model_dump(mode='json')
         result_content = result_dict['content']
+        if self.widget_session_id and ((getattr(result, 'meta', None) or {}).get('odoo/authRequired')
+                                       or requests_chat_credentials(JSONCodec.dumps(result_dict))):
+            return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]
 
         if result.isError:
             raise Exception(result_content)
