@@ -100,6 +100,7 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
         from starlette.responses import Response
         from typing import Optional
         from open_webui.utils.widget_security.context import Actor
+        from open_webui.utils.widget_security.actions import ReviewedServer
         from open_webui.utils.widget_security.http import authorize, bind_context, record_effect
         from open_webui.utils.widget_security.pipeline import Destination, Reason
         from open_webui.utils.widget_security.policy import Operation
@@ -109,17 +110,23 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
         widget = SimpleNamespace(id='widget', user_id='owner', model_id='model', knowledge_id=None,
                                  mcp_apps_enabled=True, mcp_app_tool_ids=['bridge'], security_policy=None,
                                  security_policy_revision=0)
-        owner = SimpleNamespace(model_dump=lambda: {'id': 'owner'})
+        owner = SimpleNamespace(role='user', model_dump=lambda: {'id': 'owner'})
         session = SimpleNamespace(id='session', widget_id='widget', chat_id='private-chat', ended_at=None,
                                   visitor_id='visitor', hidden_at=None)
         authorize_bridge = AsyncMock()
+        destination = 'https://bridge.example.invalid/mcp'
+        review = ReviewedServer(destination=destination, actions={
+            'refresh': {'effect': 'read', 'visibility': ['app'], 'label': 'Refresh',
+                        'arguments_schema': {'type': 'object', 'properties': {}}},
+        })
         module = SimpleNamespace(Valves=lambda **kw: kw, _handle_app_request=AsyncMock(return_value={'result': {}}),
-                                 WIDGET_SESSION_ISOLATED=True)
+                                 WIDGET_SESSION_ISOLATED=True, WIDGET_REVIEWED_DESTINATION=destination)
         async def resolve_session(request, widget, owner, session_id, visitor_id, db, **kwargs):
             return (session, None) if visitor_id == session.visitor_id else (None, 'visitor_mismatch')
         async def await_app_request(request, task):
             return await task
         ns = dict(locals(), asyncio=asyncio, router=APIRouter(), get_async_session=lambda: None,
+                  Users=SimpleNamespace(get_user_by_id=AsyncMock(return_value=owner)),
                   _ensure_public_request_size=lambda r: None, PUBLIC_WIDGET_REQUEST_BODY_LIMIT=10000,
                   _get_public_widget=AsyncMock(return_value=(widget, owner)),
                   _set_public_cors_headers=lambda *a: None, _resolve_public_session=resolve_session,
@@ -140,10 +147,12 @@ class BridgeEndpointTests(unittest.IsolatedAsyncioTestCase):
             return await ns['widget_bridge_call'](request, Response(), token=None, db=None)
         with (patch.dict(sys.modules, mocks),
               patch('open_webui.utils.widget_security.identity._key', return_value=b'fixture-key'),
+              patch('open_webui.utils.widget_security.actions.reviewed_bridge', AsyncMock(return_value=(review, {}))),
+              patch('open_webui.utils.widget_security.actions.load_reviewed_bridge', AsyncMock(return_value=module)),
               patch('open_webui.utils.widget_security.budgets.ledger.attempt', new_callable=AsyncMock) as attempt):
             self.assertEqual(await call(), {'result': {}})
             self.assertEqual(attempt.await_args.args[0].turn, 'fixture-turn')
-            authorize_bridge.assert_awaited_once()
+            authorize_bridge.assert_awaited()
             for key, value, code in [('visitor_id', 'intruder', 403), ('app_id', 'unknown', 409), ('name', 'admin/delete', 400)]:
                 previous = body[key]
                 body[key] = value

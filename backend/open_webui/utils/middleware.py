@@ -1127,6 +1127,8 @@ async def chat_completion_tools_handler(
 
                     spec = tool.get('spec', {})
                     allowed_params = spec.get('parameters', {}).get('properties', {}).keys()
+                    if completion_context(request) is not None and set(tool_function_params) - allowed_params:
+                        raise HTTPException(403, 'Widget tool arguments are unavailable')
                     tool_function_params = {k: v for k, v in tool_function_params.items() if k in allowed_params}
 
                     authorize_tool(request, tool, tool_function_name)
@@ -2730,6 +2732,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
                             mcp_tools_dict[tool_name] = {
                                 'tool_id': tool_id,
+                                'widget_dispatch_authorized': context is not None and client.widget_review is not None,
                                 'spec': {
                                     **tool_spec,
                                     'name': tool_name,
@@ -3118,6 +3121,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, *, req
     tool_type = tool.get('type', '')
     direct_tool = tool.get('direct', False)
     allowed_params = tool.get('spec', {}).get('parameters', {}).get('properties', {}).keys()
+    unexpected_params = set(params) - allowed_params
     params = {key: value for key, value in params.items() if key in allowed_params}
 
     try:
@@ -3141,6 +3145,8 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call, *, req
         widget_context = completion_context(request) if request is not None else None
         if request is not None:
             authorize_tool(request, tool, name)
+        if widget_context is not None and unexpected_params:
+            raise HTTPException(403, 'Widget tool arguments are unavailable')
         if tool_type != 'mcp' and widget_context is not None:
             from open_webui.utils.widget_security.budgets import tool_attempt
 

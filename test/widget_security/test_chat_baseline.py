@@ -114,6 +114,7 @@ async def run_fixture():
             return 'fixture-tool-marker'
 
         return {'read_fixture': {'tool_id': BRIDGE, 'callable': read_fixture, 'type': 'local',
+                                 'widget_dispatch_authorized': True,
                                  'spec': {'name': 'read_fixture', 'description': 'Read fixture',
                                           'parameters': {'type': 'object', 'properties': {}}}}}
 

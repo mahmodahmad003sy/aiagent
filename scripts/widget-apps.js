@@ -1,5 +1,5 @@
 // MCP App host with opaque iframe origins and server-authorized RPC.
-// Native sign-in stays offline; bridges may declare HTTPS resource/network origins.
+// Both types of app use the host RPC channel for network effects.
 export function mountApp(container, payload, callTool) {
 	const frame = document.createElement('iframe');
 	frame.title = payload.bridge ? 'MCP App' : 'Private Odoo sign-in';
@@ -7,46 +7,29 @@ export function mountApp(container, payload, callTool) {
 	frame.referrerPolicy = 'no-referrer';
 	frame.style.cssText =
 		'display:block;width:100%;height:440px;border:0;border-radius:14px;background:transparent';
-	function domains(key) {
-		const values = payload.bridge && payload.csp && payload.csp[key];
-		if (!Array.isArray(values)) return '';
-		return values
-			.slice(0, 32)
-			.flatMap((value) => {
-				try {
-					const url = new URL(value);
-					return url.protocol === 'https:' &&
-						!url.username &&
-						!url.password &&
-						url.pathname === '/' &&
-						!url.search &&
-						!url.hash
-						? [url.origin]
-						: [];
-				} catch {
-					return [];
-				}
-			})
-			.join(' ');
-	}
-	const resources = domains('resourceDomains');
-	const connections = domains('connectDomains');
 	const policy =
-		"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'";
-	const bridgePolicy = `default-src 'none'; script-src 'unsafe-inline' ${resources}; style-src 'unsafe-inline' ${resources}; img-src data: blob: ${resources}; font-src data: ${resources}; connect-src ${connections || "'none'"}; frame-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'`;
+		"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; object-src 'none'";
 	// Policy must precede any app-controlled content, including scripts in <head>.
 	frame.srcdoc =
 		'<!doctype html><meta http-equiv="Content-Security-Policy" content="' +
-		(payload.bridge ? bridgePolicy : policy) +
+		policy +
 		'">' +
 		payload.html;
 	let disposed = false;
 	let initialized = false;
+	let loaded = false;
+	const requests = new Set();
+	const expires = Date.now() + 300_000;
+	frame.addEventListener('load', () => {
+		if (loaded) frame.remove();
+		loaded = true;
+	});
 	function send(message) {
 		if (!disposed) frame.contentWindow.postMessage({ jsonrpc: '2.0', ...message }, '*');
 	}
 	async function receive(event) {
-		if (disposed || event.source !== frame.contentWindow || event.origin !== 'null') return;
+		if (disposed || !frame.isConnected || Date.now() >= expires ||
+			event.source !== frame.contentWindow || event.origin !== 'null') return;
 		const message = event.data;
 		if (!message || message.jsonrpc !== '2.0' || typeof message.method !== 'string') return;
 		const reply = (result) => send({ id: message.id, result });
@@ -77,12 +60,22 @@ export function mountApp(container, payload, callTool) {
 				(payload.bridge && ['resources/read', 'resources/list'].includes(message.method)))
 		) {
 			const requestId = `${typeof message.id}:${message.id}`;
-			if (!['string', 'number'].includes(typeof message.id) || requestId.length > 128) return;
+			const params = message.params;
+			if (!['string', 'number'].includes(typeof message.id) || requestId.length > 128 ||
+				requests.has(requestId) || requests.size >= 128 || !params ||
+				typeof params !== 'object' || Array.isArray(params) ||
+				['approval_id', 'approved', 'session_capability', 'app_id', 'request_id'].some((key) => key in params))
+				return;
+			if (message.method === 'tools/call' && (typeof params.name !== 'string' ||
+				params.name.length > 128 || (params.arguments !== undefined &&
+					(!params.arguments || typeof params.arguments !== 'object' || Array.isArray(params.arguments)))))
+				return;
+			requests.add(requestId);
 			try {
 				const result = await callTool(
 					payload.bridge
-						? { name: message.method, arguments: message.params || {}, request_id: requestId }
-						: { ...message.params, request_id: requestId }
+						? { name: message.method, arguments: params, request_id: requestId }
+						: { name: params.name, arguments: params.arguments || {}, request_id: requestId }
 				);
 				if (payload.bridge && result.error) send({ id: message.id, error: result.error });
 				else reply(payload.bridge ? result.result : result);

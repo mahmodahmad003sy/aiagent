@@ -1201,7 +1201,10 @@ async def generate_chat_completion(
     payload['model'] = strip_provider_model_prefix(payload['model'], prefix_id)
 
     from open_webui.utils.widget_security.budgets import reserve_chat
+    from open_webui.utils.widget_security.connections import connect, effect_context
+    from open_webui.utils.widget_security.pipeline import Destination
 
+    connect(effect_context.get(), Destination.PROVIDER)
     budget_ticket = await reserve_chat(
         payload, 'ollama', external_tokens=getattr(request.state, 'widget_rag_tokens', 0),
         context_window=api_config.get('widget_context_window'),

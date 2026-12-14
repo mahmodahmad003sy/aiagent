@@ -25,6 +25,20 @@ class WidgetBudgetLedger(Base):
     state = Column(JSON, nullable=False)
 
 
+class WidgetActionApproval(Base):
+    __tablename__ = 'widget_action_approval'
+
+    id = Column(String(32), primary_key=True)
+    widget_id = Column(Text, nullable=False)
+    session_id = Column(Text, nullable=False)
+    actor_id = Column(Text, nullable=False)
+    revision = Column(BigInteger, nullable=False)
+    binding = Column(String(64), nullable=False)
+    effect_key = Column(String(64), unique=True)
+    expires_at = Column(BigInteger, nullable=False, index=True)
+    state = Column(String(12), nullable=False)
+
+
 def generate_widget_token() -> str:
     return f'wgt_{secrets.token_urlsafe(32)}'
 

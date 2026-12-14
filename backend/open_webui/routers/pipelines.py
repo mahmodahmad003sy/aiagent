@@ -81,6 +81,10 @@ async def process_pipeline_inlet_filter(request, payload, user, models):
     if not sorted_filters:
         return payload
 
+    from open_webui.utils.widget_security.connections import connect
+    from open_webui.utils.widget_security.pipeline import Destination
+
+    connect(getattr(request.state, 'widget_security_context', None), Destination.PROVIDER, approved=False)
     async with aiohttp.ClientSession(trust_env=True) as session:
         for filter in sorted_filters:
             urlIdx = filter.get('urlIdx')
@@ -146,6 +150,10 @@ async def process_pipeline_outlet_filter(request, payload, user, models):
     if not sorted_filters:
         return payload
 
+    from open_webui.utils.widget_security.connections import connect
+    from open_webui.utils.widget_security.pipeline import Destination
+
+    connect(getattr(request.state, 'widget_security_context', None), Destination.PROVIDER, approved=False)
     async with aiohttp.ClientSession(trust_env=True) as session:
         for filter in sorted_filters:
             urlIdx = filter.get('urlIdx')

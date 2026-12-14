@@ -72,10 +72,19 @@ async def authenticate(client, turn, session_id, resource_uri):
         from open_webui.utils.widget_security.pipeline import Destination
         from open_webui.utils.widget_security.policy import Operation
 
-        authorize(client.widget_context, Operation.READ_RESOURCE, resource_uri, Destination.TOOL)
+        from open_webui.utils.widget_security.pipeline import Attributes
+
+        review = getattr(client, 'widget_review', None)
+        authorize(client.widget_context, Operation.READ_RESOURCE, resource_uri, Destination.TOOL,
+                  Attributes(action_approved=bool(review and resource_uri in review.resources)))
     resource = await client.read_resource(resource_uri)
     html = next((item.get('text') for item in resource.get('contents', [])
                  if item.get('mimeType') == 'text/html;profile=mcp-app'), None)
+    if client.widget_context is not None:
+        from open_webui.utils.widget_security.actions import approved_markup
+
+        if not approved_markup(review, resource_uri, html):
+            return False
     if (not html or len(html) > 2_000_000 or not getattr(turn, 'allow_apps', True)
             or not await client.widget_access_active()):
         return False
@@ -117,9 +126,19 @@ async def authenticate(client, turn, session_id, resource_uri):
                         return False
                     if pending.closed or future.cancelled() or not await client.widget_access_active():
                         return False
+                    if client.widget_context is not None:
+                        await client.authorize_widget_action(name, arguments, private_sign_in=True)
+                        if pending.closed or future.cancelled():
+                            return False
                     response = await client.session.call_tool(name, arguments)
                     data = response.model_dump(mode='json')
                     authenticated = not data.get('isError') and (data.get('structuredContent') or {}).get('authenticated') is True
+                    if authenticated and client.widget_context is not None:
+                        from open_webui.utils.widget_security.actions import remember_sign_in
+
+                        remember_sign_in(client.widget_context, f'server:mcp:{client.server_name}',
+                                         client.widget_review.destination,
+                                         data['structuredContent'].get('widget_action_grants'))
                     data = {'content': [{'type': 'text', 'text': 'Signed in.' if authenticated else 'Sign-in failed.'}],
                             'structuredContent': {'authenticated': authenticated}, 'isError': not authenticated}
                 except Exception:

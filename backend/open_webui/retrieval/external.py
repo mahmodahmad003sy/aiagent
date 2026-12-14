@@ -318,6 +318,10 @@ async def retrieve_external_knowledge_for_connection(
     count: int,
     user=None,
 ) -> dict:
+    from open_webui.utils.widget_security.connections import connect, effect_context
+    from open_webui.utils.widget_security.pipeline import Destination
+
+    connect(effect_context.get(), Destination.KNOWLEDGE, approved=False)
     auth_config = connection.get('auth_config') or {}
     if not connection.get('enabled', True):
         raise RuntimeError('External knowledge connection is disabled')

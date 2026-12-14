@@ -15,12 +15,18 @@ from open_webui.utils.widget_security.pipeline import (
 from open_webui.utils.widget_security.policy import Operation, Outcome, PLATFORM_REVISION
 
 
-def authorize(context: WidgetContext | None, operation: Operation, resource_id: str,
-              destination: Destination, attributes: Attributes = Attributes()):
+def decide(context: WidgetContext | None, operation: Operation, resource_id: str,
+           destination: Destination, attributes: Attributes = Attributes()):
     start = perf_counter()
     resource = Resource(resource_id, context.widget_id, context.owner_id) if context else None
     decision = evaluate(context, operation, resource, destination, attributes)
     record_decision(context, operation, decision, (perf_counter() - start) * 1000)
+    return decision
+
+
+def authorize(context: WidgetContext | None, operation: Operation, resource_id: str,
+              destination: Destination, attributes: Attributes = Attributes()):
+    decision = decide(context, operation, resource_id, destination, attributes)
     if decision.outcome is Outcome.LIMIT:
         raise HTTPException(413, 'Widget request exceeds its policy limit')
     if decision.outcome is not Outcome.ALLOW:
@@ -61,7 +67,8 @@ def authorize_completion(request, user, model_id, *, initial=False):
 def authorize_tool(request, tool, name):
     context = completion_context(request)
     if context is not None:
-        authorize(context, Operation.EXECUTE, tool.get('tool_id') or name, Destination.TOOL)
+        authorize(context, Operation.EXECUTE, tool.get('tool_id') or name, Destination.TOOL,
+                  Attributes(action_approved=tool.get('widget_dispatch_authorized') is True))
 
 
 _ROUTE_OPERATIONS = {

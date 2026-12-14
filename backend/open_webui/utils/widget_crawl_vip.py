@@ -56,8 +56,16 @@ def decode_page(url, data, max_bytes):
 
 async def fetch_vip(url, selector, max_bytes, check_cancel):
     from open_webui.utils.widget_security.budgets import job_attempt, job_thread, job_work_used
+    from open_webui.utils.widget_security.connections import effect_context, public_connect
+    from fastapi import HTTPException
 
-    await asyncio.to_thread(validate_url, url)
+    if effect_context.get() is not None:
+        # A remote renderer resolves its own subrequests beyond this process's DNS and redirect checks.
+        return FetchResult(url, 'blocked', error='Remote rendering is unavailable for authorized widget jobs.')
+    try:
+        await public_connect(url, validate_url)
+    except (ValueError, HTTPException):
+        return FetchResult(url, 'blocked')
     token = api_key()
     if not token:
         return FetchResult(url, 'blocked', error='VIP crawling requires SCRAPER_API_KEY on the server.')

@@ -616,6 +616,49 @@
 			});
 	}
 
+    function showActionConfirmation(container, challenge, expectedSession, signal) {
+        return new Promise(function (resolve) {
+            if (!challenge || !/^[a-f0-9]{32}$/.test(challenge.id) || !container.isConnected) {
+                resolve(null);
+                return;
+            }
+            var prompt = document.createElement('div');
+            prompt.setAttribute('role', 'group');
+            prompt.setAttribute('aria-label', 'Confirm widget action');
+            var summary = document.createElement('p');
+            summary.textContent = challenge.effect + ' on ' + challenge.target + ' at ' + challenge.destination;
+            prompt.appendChild(summary);
+            container.appendChild(prompt);
+            var timeout = setTimeout(function () { finish(null); }, 90000);
+            function finish(result) {
+                clearTimeout(timeout);
+                prompt.remove();
+                if (signal) signal.removeEventListener('abort', onAbort);
+                resolve(result);
+            }
+            function onAbort() { finish(null); }
+            if (signal) signal.addEventListener('abort', onAbort, { once: true });
+            [true, false].forEach(function (approved) {
+                var button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = approved ? 'Confirm action' : 'Decline';
+                button.onclick = function (event) {
+                    if (!event.isTrusted || !prompt.isConnected || sessionId !== expectedSession) return;
+                    prompt.querySelectorAll('button').forEach(function (control) { control.disabled = true; });
+                    fetch(apiBase + '/api/v1/widgets/public/action/confirm', {
+                        method: 'POST', headers: {'Content-Type': 'application/json', 'X-Widget-Token': token},
+                        signal: signal,
+                        body: JSON.stringify({widget_id: widgetId, session_id: sessionId, visitor_id: state.visitor_id,
+                            session_capability: sessionCapability, approval_id: challenge.id, approved: approved})
+                    }).then(function (response) {
+                        finish(response.ok && approved ? challenge.id : null);
+                    }).catch(function () { finish(null); });
+                };
+                prompt.appendChild(button);
+            });
+        });
+    }
+
     function showPrivateApp(assistant, payload) {
         var container = document.createElement('div');
         container.className = 'owui-private-app';
@@ -630,16 +673,27 @@
         var dispose = window.OpenWebUIWidgetMarkdown.mountApp(container, payload, function (params) {
             return tabLease.then(function (owned) {
                 if (!owned || !sessionCapability || sessionId !== appSession) throw new Error('Sign-in unavailable');
-                return fetch(apiBase + (payload.bridge ? '/api/v1/widgets/public/bridge/call' : '/api/v1/widgets/public/app/call'), {
-                method: 'POST', headers: {'Content-Type': 'application/json', 'X-Widget-Token': token},
-                signal: controller.signal,
-                body: JSON.stringify({widget_id: widgetId, session_id: sessionId, visitor_id: state.visitor_id,
+                var body = {widget_id: widgetId, session_id: sessionId, visitor_id: state.visitor_id,
                     session_capability: sessionCapability, request_id: params.request_id,
-                    app_id: payload.id, name: params.name, arguments: params.arguments || {}})
-                }).then(function (response) {
-                    if (!response.ok) throw new Error('Sign-in unavailable');
-                    return response.json();
-                });
+                    app_id: payload.id, name: params.name, arguments: params.arguments || {}};
+                function submit(approvalId) {
+                    if (approvalId) body.approval_id = approvalId;
+                    return fetch(apiBase + (payload.bridge ? '/api/v1/widgets/public/bridge/call' : '/api/v1/widgets/public/app/call'), {
+                        method: 'POST', headers: {'Content-Type': 'application/json', 'X-Widget-Token': token},
+                        signal: controller.signal, body: JSON.stringify(body)
+                    }).then(function (response) {
+                        if (response.ok) return response.json();
+                        if (!payload.bridge || response.status !== 409 || approvalId) throw new Error('App unavailable');
+                        return response.json().then(function (data) {
+                            return showActionConfirmation(container, data.detail && data.detail.widget_action_confirmation,
+                                appSession, controller.signal);
+                        }).then(function (approvedId) {
+                            if (!approvedId) throw new Error('Action was not confirmed');
+                            return submit(approvedId);
+                        });
+                    });
+                }
+                return submit(null);
             });
         });
         scrollMessages();
@@ -693,6 +747,11 @@
                     }
                     if (data.widget_app) {
                         privateApps[data.widget_app.id] = showPrivateApp(assistant, data.widget_app);
+                        return;
+                    }
+                    if (data.widget_action_confirmation) {
+                        showActionConfirmation(assistant, data.widget_action_confirmation, sessionId);
+                        scrollMessages();
                         return;
                     }
                     if (data.widget_app_closed) {

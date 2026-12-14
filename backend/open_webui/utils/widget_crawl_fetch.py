@@ -36,6 +36,17 @@ def widget_http_session():
     Destination URLs remain validated. A proxy resolves destinations remotely, so
     the administrator must ensure that proxy also blocks internal destinations.
     """
+    from open_webui.utils.widget_security.connections import assert_public_addresses, effect_context
+
+    if effect_context.get() is not None:
+        class WidgetPublicConnector(_SSRFSafeConnector):
+            async def _resolve_host(self, host, port, traces=None):
+                results = await super()._resolve_host(host, port, traces=traces)
+                assert_public_addresses([result['host'] for result in results])
+                return results
+
+        return aiohttp.ClientSession(connector=WidgetPublicConnector(), trust_env=False,
+                                     cookie_jar=aiohttp.DummyCookieJar())
     if os.environ.get('WIDGET_CRAWLER_TRUST_ENV', 'false').lower() != 'true':
         return get_ssrf_safe_session(trust_env=False, store_cookies=False)
     proxies = getproxies()
@@ -125,12 +136,14 @@ class CrawlFetcher:
         read_body: bool = True,
     ) -> FetchResult:
         from open_webui.utils.widget_security.budgets import job_work_used
+        from open_webui.utils.widget_security.connections import public_connect
+        from fastapi import HTTPException
 
         current = url
         for _ in range(MAX_REDIRECTS + 1):
             try:
-                await asyncio.to_thread(validate_url, current)
-            except ValueError:
+                await public_connect(current, validate_url)
+            except (ValueError, HTTPException):
                 return FetchResult(url=current, status='blocked')
 
             try:

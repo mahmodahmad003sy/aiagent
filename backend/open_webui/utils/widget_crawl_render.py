@@ -129,6 +129,8 @@ class CrawlRenderer:
                 log.debug('Widget crawl renderer cleanup failed: %s', e)
 
     async def _start(self) -> bool:
+        from open_webui.utils.widget_security.connections import effect_context
+
         async with self._lock:
             if self.available is not None:
                 return self.available
@@ -142,7 +144,8 @@ class CrawlRenderer:
             except Exception as e:
                 return self._unavailable(f'Playwright failed to start: {e}')
 
-            ws_url = await _playwright_ws_url()
+            scoped = effect_context.get() is not None
+            ws_url = None if scoped else await _playwright_ws_url()
             if ws_url:
                 try:
                     self._browser = await self._playwright.chromium.connect(ws_url)
@@ -154,7 +157,12 @@ class CrawlRenderer:
                 last_error = None
                 for channel in BROWSER_CHANNELS:
                     try:
-                        self._browser = await self._playwright.chromium.launch(headless=True, channel=channel)
+                        args = [
+                            '--proxy-server=http://127.0.0.1:9', '--proxy-bypass-list=<-loopback>',
+                            '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+                            '--disable-background-networking',
+                        ] if scoped else []
+                        self._browser = await self._playwright.chromium.launch(headless=True, channel=channel, args=args)
                         self.engine = channel or 'chromium'
                         break
                     except Exception as e:
@@ -176,7 +184,13 @@ class CrawlRenderer:
 
     async def render(self, url: str) -> RenderResult:
         from open_webui.utils.widget_security.budgets import job_attempt
+        from open_webui.utils.widget_security.connections import public_connect
+        from fastapi import HTTPException
 
+        try:
+            await public_connect(url, validate_url)
+        except (ValueError, HTTPException):
+            return RenderResult(url=url, status='blocked')
         await job_attempt('render')
         if not await self._start():
             return RenderResult(url=url, status='unavailable', error=self.error)
@@ -193,8 +207,8 @@ class CrawlRenderer:
                     address = urlsplit(request.url)._replace(query='', fragment='').geturl()
                     failed_resources.append(address)
             page.on('requestfailed', record_failure)
-            await page.route('**/*', lambda route: self._intercept(route, downloaded, discovered_links))
-            await page.route_web_socket('**/*', lambda ws_route: ws_route.close())
+            await context.route('**/*', lambda route: self._intercept(route, downloaded, discovered_links))
+            await context.route_web_socket('**/*', lambda ws_route: ws_route.close())
 
             try:
                 # A slow third-party script can hold DOMContentLoaded past the request
@@ -261,9 +275,16 @@ class CrawlRenderer:
 
     async def _intercept(self, route, downloaded: list[int], discovered_links: dict | None = None) -> None:
         from open_webui.utils.widget_security.budgets import job_work_used
+        from open_webui.utils.widget_security.connections import public_connect
+        from fastapi import HTTPException
 
         request = route.request
         if request.resource_type in BLOCKED_RESOURCE_TYPES or not request.url.startswith(('http://', 'https://')):
+            await route.abort()
+            return
+        try:
+            await public_connect(request.url, validate_url)
+        except (ValueError, HTTPException):
             await route.abort()
             return
 
@@ -283,7 +304,8 @@ class CrawlRenderer:
             for _ in range(MAX_REDIRECTS + 1):
                 # The browser would resolve the hostname again after our check, so we fetch it ourselves.
                 stage = 'URL validation'
-                await asyncio.to_thread(validate_url, current)
+                if current != request.url:
+                    await public_connect(current, validate_url)
                 stage = 'resource download'
                 job_work_used('fetch', 1)
                 async with self._session.request(
@@ -298,8 +320,18 @@ class CrawlRenderer:
                     stage = 'resource body'
                     location = response.headers.get('Location')
                     if response.status in REDIRECT_STATUSES and location:
-                        hop_cookies += [('set-cookie', value) for value in response.headers.getall('Set-Cookie', [])]
-                        current = urljoin(str(response.url), location)
+                        next_url = urljoin(str(response.url), location)
+                        if urlsplit(next_url).netloc.casefold() == urlsplit(current).netloc.casefold() and (
+                            urlsplit(next_url).scheme == urlsplit(current).scheme
+                        ):
+                            hop_cookies += [('set-cookie', value) for value in response.headers.getall('Set-Cookie', [])]
+                        else:
+                            hop_cookies.clear()
+                            headers = {key: value for key, value in headers.items()
+                                       if key.lower() in {'accept', 'accept-language', 'user-agent'}}
+                            if post_data:
+                                raise ValueError('Cross-origin browser body redirect is unavailable')
+                        current = next_url
                         continue
 
                     body = bytearray()

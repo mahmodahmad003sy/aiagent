@@ -267,11 +267,21 @@ async def connect_mcp_server(
         return headers
 
     if widget_context:
+        from open_webui.utils.widget_security.actions import registry
+        from open_webui.utils.widget_security.connections import connector_entry
+
+        endpoint = mcp_server_connection.get('url', '')
+        reviewed = connector_entry(widget_context, server_id, endpoint, registry())
         try:
             await get_headers()
         except ValueError:
             return None
-        auth = WidgetConnectorAuth(get_headers)
+        async def authorized_headers():
+            if connector_entry(widget_context, server_id, endpoint, registry()) != reviewed:
+                raise HTTPException(403, 'Widget connector review changed')
+            return await get_headers()
+
+        auth = WidgetConnectorAuth(authorized_headers, endpoint)
     else:
         auth = OAuthTokenAuth(get_headers) if mcp_server_connection.get('auth_type') == 'system_oauth' else None
     headers = {} if auth else await get_headers()
@@ -288,6 +298,7 @@ async def connect_mcp_server(
         client.widget_session_id = widget_context.session_id
         client.widget_turn = get_widget_turn(metadata.get('message_id'))
         client.widget_context = widget_context
+        client.widget_review = reviewed
         client.check_widget_access = check_widget_access
     try:
         await client.connect(
@@ -435,11 +446,27 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
                 log.warning(f'Access denied to tool {tool_id} for user {user.id}')
                 continue
 
+            if widget_context is not None:
+                from open_webui.utils.widget_security.actions import register_bridge, reviewed_bridge as get_bridge_review
+                from open_webui.utils.widget_security.connections import connect, endpoint
+                from open_webui.utils.widget_security.pipeline import Destination
+
+                try:
+                    reviewed_bridge, reviewed_valves = await get_bridge_review(tool_id)
+                    if register_bridge(tool) != reviewed_bridge:
+                        continue
+                    connect(widget_context, Destination.TOOL, approved=bool(endpoint(reviewed_bridge.destination)))
+                except HTTPException:
+                    continue
             tools_cache = get_tools_cache(request)
             tool_contents_cache = get_tool_contents_cache(request)
             module = tools_cache.get(tool_id)
             if module is None or tool_contents_cache.get(tool_id) != tool.content:
-                module, _, source_module = await load_tool_module_by_id(tool_id, content=tool.content)
+                if widget_context is None:
+                    module, _, source_module = await load_tool_module_by_id(tool_id, content=tool.content)
+                else:
+                    module, _, source_module = await load_tool_module_by_id(
+                        tool_id, content=tool.content, install_requirements=False)
                 set_tool_module_in_cache(request, tool_id, tool.content, module, source_module)
 
             tool_extra_params = extra_params
@@ -447,7 +474,8 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
             if widget_context is not None:
                 from open_webui.utils.mcp.widget_bridges import accepts_widget_session, bridge_session_identity
 
-                if not accepts_widget_session(module):
+                if (not accepts_widget_session(module) or
+                        getattr(module, 'WIDGET_REVIEWED_DESTINATION', None) != reviewed_bridge.destination):
                     continue
                 scoped_request, __user__, chat_scope = bridge_session_identity(request, tool_id, widget_context.session_id)
                 tool_extra_params = {
@@ -459,14 +487,14 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
 
             # Set valves for the tool
             if hasattr(module, 'valves') and hasattr(module, 'Valves'):
-                valves = await Tools.get_tool_valves_by_id(tool_id) or {}
+                valves = reviewed_valves if widget_context is not None else await Tools.get_tool_valves_by_id(tool_id) or {}
                 module.valves = module.Valves(**valves)
             if widget_context is None and hasattr(module, 'UserValves'):
                 __user__['valves'] = module.UserValves(  # type: ignore
                     **await Tools.get_user_valves_by_id_and_user_id(tool_id, user.id)
                 )
 
-            for spec in tool.specs:
+            for spec in (copy.deepcopy(tool.specs) if widget_context is not None else tool.specs):
                 # TODO: Fix hack for OpenAI API
                 # Some times breaks OpenAI but others don't. Leaving the comment
                 for val in spec.get('parameters', {}).get('properties', {}).values():
@@ -482,11 +510,18 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
                 function_name = spec['name']
                 if widget_context is not None and is_credential_tool(function_name, spec['parameters']['properties']):
                     continue
+                if widget_context is not None:
+                    from open_webui.utils.widget_security.actions import action_for
+
+                    action = action_for(reviewed_bridge, function_name, 'model', spec['parameters'])
+                    if not action or action.effect == 'authenticate':
+                        continue
                 tool_function = getattr(module, function_name)
                 if tool_id in getattr(request.state, 'widget_app_bridge_ids', set()):
                     from open_webui.utils.mcp.widget_bridges import wrap_bridge
                     tool_function = wrap_bridge(tool_function, request, tool_id,
-                                                (extra_params.get('__metadata__') or {}).get('message_id'))
+                                                (extra_params.get('__metadata__') or {}).get('message_id'),
+                                                schema=spec['parameters'])
 
                 callable = await get_async_tool_function_and_apply_extra_params(
                     tool_function,
@@ -498,7 +533,9 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
                 )
 
                 # TODO: Support Pydantic models as parameters
-                if callable.__doc__ and callable.__doc__.strip() != '':
+                if widget_context is not None:
+                    spec['description'] = action.label
+                elif callable.__doc__ and callable.__doc__.strip() != '':
                     s = re.split(':(param|return)', callable.__doc__, 1)
                     spec['description'] = s[0]
                 else:
@@ -506,6 +543,7 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
 
                 tool_dict = {
                     'tool_id': tool_id,
+                    'widget_dispatch_authorized': widget_context is not None,
                     'callable': callable,
                     'spec': spec,
                     # Misc info

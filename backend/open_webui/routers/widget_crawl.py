@@ -80,7 +80,9 @@ async def upload_widget_knowledge(request: Request, widget_id: str, file: Upload
     if not owner:
         raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
     from open_webui.utils.widget_security.budgets import job_budget, job_work_used
+    from open_webui.utils.widget_security.connections import effect_context
 
+    effect_token = effect_context.set(context)
     try:
         async with job_budget(widget.user_id, widget.id, 'upload'):
             job_work_used('bytes', len(data))
@@ -96,6 +98,8 @@ async def upload_widget_knowledge(request: Request, widget_id: str, file: Upload
             )
     except TimeoutError:
         raise HTTPException(429, 'Widget indexing reached its time limit') from None
+    finally:
+        effect_context.reset(effect_token)
     if outcome != 'embedded':
         raise HTTPException(400, detail=error or 'The file could not be processed')
     # Local uploads are deliberately outside the crawl-sync manifest, so re-crawls preserve them.
@@ -201,13 +205,17 @@ async def _run_authorized_job(widget_id, run_id, user_id, trace_id, runner, canc
         await finish(run.id, 'failed', {}, error='Widget policy denied the operation')
         return
     from open_webui.utils.widget_security.budgets import job_budget
+    from open_webui.utils.widget_security.connections import effect_context
 
+    effect_token = effect_context.set(context)
     try:
         async with job_budget(widget.user_id, widget_id, run_id):
             await runner(cancel_event)
     except (TimeoutError, HTTPException):
         finish = ChatWidgetCrawlRuns.finish_extend if extend else ChatWidgetCrawlRuns.finish_run
         await finish(run.id, 'failed', {}, error='Widget job reached its work limit or budget storage was unavailable')
+    finally:
+        effect_context.reset(effect_token)
 
 
 def _is_active(run: ChatWidgetCrawlRunModel) -> bool:

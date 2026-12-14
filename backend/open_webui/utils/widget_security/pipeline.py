@@ -32,6 +32,9 @@ class Reason(StrEnum):
     TIMEOUT = 'timeout'
     EFFECT_FAILED = 'effect_failed'
     REMOTE_LOGOUT_FAILED = 'remote_logout_failed'
+    ACTION_NOT_APPROVED = 'action_not_approved'
+    CONFIRMATION_REQUIRED = 'confirmation_required'
+    DESTINATION_NOT_APPROVED = 'destination_not_approved'
 
 
 class Destination(StrEnum):
@@ -54,6 +57,10 @@ class Resource:
 class Attributes:
     message_chars: int | None = None
     classifier: object | None = None
+    destination_approved: bool | None = None
+    action_approved: bool | None = None
+    confirmation_required: bool = False
+    confirmed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +76,7 @@ class Decision:
 _DESTINATIONS = {
     Operation.ACCEPT_MESSAGE: {Destination.WIDGET},
     Operation.READ_RESOURCE: {Destination.KNOWLEDGE, Destination.WEBSITE, Destination.TOOL},
-    Operation.CONNECT: {Destination.WEBSITE, Destination.TOOL},
+    Operation.CONNECT: {Destination.WEBSITE, Destination.TOOL, Destination.PROVIDER, Destination.KNOWLEDGE},
     Operation.STORE: {Destination.WIDGET, Destination.KNOWLEDGE},
     Operation.INDEX: {Destination.KNOWLEDGE},
     Operation.SEND_MODEL: {Destination.PROVIDER},
@@ -111,6 +118,12 @@ def evaluate(context: WidgetContext | None, operation: Operation | str, resource
     allowed = context.policy.allowed_operations
     if operation in RESTRICTABLE_OPERATIONS and allowed is not None and operation not in allowed:
         return decision(Outcome.DENY, Reason.POLICY_RESTRICTED)
+    if operation is Operation.CONNECT and attributes.destination_approved is False:
+        return decision(Outcome.DENY, Reason.DESTINATION_NOT_APPROVED)
+    if operation in {Operation.EXECUTE, Operation.READ_RESOURCE} and attributes.action_approved is False:
+        return decision(Outcome.DENY, Reason.ACTION_NOT_APPROVED)
+    if operation is Operation.EXECUTE and attributes.confirmation_required and not attributes.confirmed:
+        return decision(Outcome.CONFIRM, Reason.CONFIRMATION_REQUIRED)
     limit = None
     if operation is Operation.ACCEPT_MESSAGE:
         limit = context.policy.max_message_chars or PLATFORM_MESSAGE_LIMIT

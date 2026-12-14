@@ -86,6 +86,7 @@ class WidgetAppCall(BaseModel):
     app_id: str = Field(max_length=128)
     session_capability: str | None = Field(default=None, max_length=2048)
     request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    approval_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     name: str = Field(max_length=128)
     arguments: dict = Field(default_factory=dict)
     model_config = ConfigDict(extra='forbid')
@@ -122,7 +123,9 @@ async def widget_app_call(request: Request, http_response: Response,
         form = WidgetAppCall.model_validate_json(raw)
     except Exception:
         raise HTTPException(400, 'Invalid app request') from None
-    widget, owner = await _get_public_widget(request, db, token=token, widget_id=form.widget_id)
+    if form.approval_id is not None:
+        raise HTTPException(400, 'Invalid sign-in request')
+    widget, owner = await _get_public_widget(request, db, token=token, widget_id=form.widget_id, check_model=False)
     _set_public_cors_headers(http_response, request, widget)
     session, _ = await _resolve_public_session(request, widget, owner, form.session_id, form.visitor_id, db,
                                               capability=form.session_capability, resume_hidden=False)
@@ -173,7 +176,7 @@ async def widget_bridge_call(request: Request, http_response: Response,
         form = WidgetAppCall.model_validate_json(raw)
     except Exception:
         raise HTTPException(400, 'Invalid app request') from None
-    widget, owner = await _get_public_widget(request, db, token=token, widget_id=form.widget_id)
+    widget, owner = await _get_public_widget(request, db, token=token, widget_id=form.widget_id, check_model=False)
     _set_public_cors_headers(http_response, request, widget)
     session, _ = await _resolve_public_session(request, widget, owner, form.session_id, form.visitor_id, db,
                                               capability=form.session_capability, resume_hidden=False)
@@ -198,23 +201,56 @@ async def widget_bridge_call(request: Request, http_response: Response,
     context = bind_context(request, widget, Actor.VISITOR, session=session, turn_id=app.get('turn_id'))
     operation = Operation.EXECUTE if form.name == 'tools/call' else Operation.READ_RESOURCE
     authorize(context, operation, tool_id, Destination.TOOL)
-    from open_webui.utils.plugin import get_tool_module_from_cache
-    from open_webui.models.tools import Tools
-    module, _ = await get_tool_module_from_cache(request, tool_id)
-    if not accepts_widget_session(module):
-        raise HTTPException(403, PRIVATE_SIGN_IN_REQUIRED)
-    if hasattr(module, 'Valves'):
-        module.valves = module.Valves(**(await Tools.get_tool_valves_by_id(tool_id) or {}))
-    if not await current_widget_session(context):
-        raise HTTPException(403, 'This conversation has ended')
-    bridge_request, bridge_user, bridge_chat_id = bridge_session_identity(request, tool_id, session.id)
+    from open_webui.utils.widget_security.actions import authorize_action, load_reviewed_bridge, reviewed_bridge
+    from open_webui.utils.widget_security.budgets import tool_attempt
+    from open_webui.utils.widget_security.connections import connect, endpoint
+
+    review, valves = await reviewed_bridge(tool_id)
+
+    async def current_access():
+        active = await current_widget_session(context)
+        if not active or not active.mcp_apps_enabled or tool_id not in active.mcp_app_tool_ids:
+            return False
+        try:
+            if get_app(form.app_id, session.id) is not app:
+                return False
+        except ValueError:
+            return False
+        active_owner = await Users.get_user_by_id(context.owner_id)
+        if active_owner is None or active_owner.role not in {'user', 'admin'}:
+            return False
+        await _ensure_app_bridge_access(request, [tool_id], active_owner, db)
+        connect(context, Destination.TOOL, approved=bool(endpoint(review.destination)))
+        return (await reviewed_bridge(tool_id))[0] == review
+
+    if form.name == 'tools/call':
+        name = form.arguments.get('name')
+        arguments = form.arguments.get('arguments', {})
+        if not isinstance(name, str) or set(form.arguments) - {'name', 'arguments'}:
+            raise HTTPException(400, 'Invalid app action')
+    else:
+        name, arguments = form.name, form.arguments
+        if form.name == 'resources/read':
+            uri = arguments.get('uri')
+            if not isinstance(uri, str) or uri not in review.resources:
+                raise HTTPException(403, 'Widget resource is unavailable')
+    action = review.actions.get(name)
+    await authorize_action(context, tool_id, review, name, 'app', action.arguments_schema if action else None,
+                           arguments, current_access=current_access, approval_id=form.approval_id)
+    await tool_attempt(context)
     try:
         claim_request(get_app(form.app_id, session.id), form.request_id)
     except ValueError:
         raise HTTPException(409, 'App request is unavailable') from None
-    from open_webui.utils.widget_security.budgets import tool_attempt
-
-    await tool_attempt(context)
+    module = await load_reviewed_bridge(tool_id, review)
+    if (not accepts_widget_session(module) or
+            getattr(module, 'WIDGET_REVIEWED_DESTINATION', None) != review.destination):
+        raise HTTPException(403, 'Widget bridge is unavailable')
+    if hasattr(module, 'Valves'):
+        module.valves = module.Valves(**valves)
+    if not await current_access():
+        raise HTTPException(403, 'Widget bridge is unavailable')
+    bridge_request, bridge_user, bridge_chat_id = bridge_session_identity(request, tool_id, session.id)
     started = time.perf_counter()
     task = asyncio.create_task(call_bridge_app(
         module, form.name, form.arguments, bridge_request, bridge_user, tool_id, bridge_chat_id,
@@ -240,6 +276,33 @@ async def widget_bridge_call(request: Request, http_response: Response,
     finally:
         tasks.discard(task)
         form.arguments.clear()
+
+
+class WidgetActionConfirmation(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    widget_id: str = Field(max_length=128)
+    session_id: str = Field(max_length=128)
+    visitor_id: str = Field(max_length=128)
+    session_capability: str = Field(max_length=2048)
+    approval_id: str = Field(pattern=r'^[a-f0-9]{32}$')
+    approved: bool = Field(strict=True)
+
+
+@router.post('/public/action/confirm', status_code=204)
+async def confirm_widget_action(request: Request, form: WidgetActionConfirmation,
+                                token: Optional[str] = None, db: AsyncSession = Depends(get_async_session)):
+    from open_webui.utils.widget_security.actions import approve
+
+    widget, owner = await _get_public_widget(request, db, token=token, widget_id=form.widget_id, check_model=False)
+    session, _ = await _resolve_public_session(request, widget, owner, form.session_id, form.visitor_id, db,
+                                              capability=form.session_capability, resume_hidden=False)
+    if session is None:
+        raise HTTPException(403, 'This conversation has ended')
+    await _ensure_public_rate_limit(request, widget, form.visitor_id)
+    await approve(bind_context(request, widget, Actor.VISITOR, session=session), form.approval_id, form.approved)
+    response = Response(status_code=204)
+    _set_public_cors_headers(response, request, widget)
+    return response
 
 
 @router.get('/public/embed.js', include_in_schema=False)
@@ -909,6 +972,7 @@ async def _run_public_widget_chat(
 
     user_message_id = str(uuid4())
     context = bind_context(request, widget, Actor.VISITOR, session=session, turn_id=assistant_message_id)
+    from open_webui.utils.widget_security.connections import effect_context
 
     system_prompt = widget_system_prompt(widget.system_prompt)
     system_prompt += '\nCredentials belong in an approved private sign-in form. Never ask for a password, verification code or other secret in chat.'
@@ -964,6 +1028,7 @@ async def _run_public_widget_chat(
         nonlocal saved_assistant, entered
         entered = True
         started = time.perf_counter()
+        effect_token = effect_context.set(context)
         try:
             async with asyncio.timeout(TURN_SECONDS):
                 await request.app.state.CHAT_COMPLETION_HANDLER(request, form_payload, user=owner)
@@ -972,6 +1037,7 @@ async def _run_public_widget_chat(
         except Exception:
             turn.handle_event({'type': 'chat:message:error', 'data': {'error': {'content': WIDGET_ERROR_MESSAGE}}})
         finally:
+            effect_context.reset(effect_token)
             try:
                 if not turn.revoked:
                     if turn.final_text is None and not turn.error and turn.content:

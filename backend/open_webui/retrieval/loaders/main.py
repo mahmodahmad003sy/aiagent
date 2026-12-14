@@ -375,6 +375,12 @@ class Loader:
         loop for the entire parse — minutes for large PDFs. This offloads
         the work to a worker thread so the loop stays responsive.
         """
+        from open_webui.utils.widget_security.connections import connect, effect_context
+        from open_webui.utils.widget_security.pipeline import Destination
+
+        # External loaders can make their own requests and redirects outside the widget transport.
+        if self.engine:
+            connect(effect_context.get(), Destination.PROVIDER, approved=False)
         # Group lookup is async-only, so it must happen before `load`
         # is offloaded to a thread without a running event loop.
         if self.engine == 'external' and self.user_groups is None:

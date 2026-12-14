@@ -99,6 +99,9 @@ async def notify_tool_servers_session_end(
     reason: str,
 ) -> None:
     """Ask each MCP server of the widget to drop the login of one widget conversation."""
+    from open_webui.utils.widget_security.actions import registry
+    from open_webui.utils.widget_security.connections import connector_entry
+
     for tool_id in widget.mcp_tool_ids or []:
         if not tool_id.startswith(MCP_TOOL_ID_PREFIX):
             continue
@@ -110,6 +113,7 @@ async def notify_tool_servers_session_end(
             if not connection or not connection.get('url'):
                 continue
 
+            connector_entry(None, server_id, connection['url'], registry())
             try:
                 headers = widget_connector_headers(connection, server_id, session_id, logout=True)
             except ValueError:
@@ -119,14 +123,14 @@ async def notify_tool_servers_session_end(
 
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=WIDGET_SESSION_END_TIMEOUT),
-                trust_env=True,
+                trust_env=False,
             ) as http:
                 async with http.post(
                     url,
                     json={'sessionId': headers['X-OpenWebUI-Widget-Session-Id'], 'reason': reason},
                     headers=headers,
                     allow_redirects=False,
-                    ssl=AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL,
+                    ssl=AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL if AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL is not False else True,
                 ) as response:
                     if response.status == 200:
                         log.info('Widget MCP logout acknowledged')

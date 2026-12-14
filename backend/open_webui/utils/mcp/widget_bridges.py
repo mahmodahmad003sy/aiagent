@@ -24,7 +24,7 @@ def is_app_bridge(tool):
                for value in (tool.name, title))
 
 
-def register_result(result, tool_id, session_id, turn):
+def register_result(result, tool_id, session_id, turn, *, review=None):
     from starlette.responses import HTMLResponse
     if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], HTMLResponse):
         result = result[0]
@@ -43,6 +43,11 @@ def register_result(result, tool_id, session_id, turn):
             raise ValueError('Invalid app')
     except (ValueError, KeyError, TypeError, AttributeError, UnicodeError):
         return 'This MCP App Bridge returned an unsupported app format. Update the bridge and try again.'
+    if review is not None:
+        from open_webui.utils.widget_security.actions import approved_markup
+
+        if not approved_markup(review, 'bridge', html):
+            return 'This widget app needs a new review.'
     now = time.monotonic()
     for key, value in list(_apps.items()):
         if value['expires'] < now:
@@ -100,7 +105,7 @@ def uses_private_credentials(method, arguments):
     return isinstance(name, str) and is_credential_tool(name, fields if isinstance(fields, dict) else ())
 
 
-def wrap_bridge(function, request, tool_id, message_id):
+def wrap_bridge(function, request, tool_id, message_id, *, schema=None):
     from functools import wraps
     from inspect import isawaitable
 
@@ -110,19 +115,30 @@ def wrap_bridge(function, request, tool_id, message_id):
         from starlette.responses import HTMLResponse
 
         context = getattr(request.state, 'widget_security_context', None)
+        review = None
         if context is not None:
             from open_webui.utils.widget_sessions import current_widget_session
-
-            widget = await current_widget_session(context)
-            if not widget or not widget.mcp_apps_enabled or tool_id not in widget.mcp_app_tool_ids:
-                return PRIVATE_SIGN_IN_REQUIRED
             from open_webui.models.users import Users
             from open_webui.routers.widgets import _ensure_app_bridge_access
+            from open_webui.utils.widget_security.actions import authorize_action, reviewed_bridge
+            from open_webui.utils.widget_security.connections import connect, endpoint
+            from open_webui.utils.widget_security.pipeline import Destination
 
-            owner = await Users.get_user_by_id(widget.user_id)
-            if not owner or owner.role not in {'admin', 'user'}:
-                return PRIVATE_SIGN_IN_REQUIRED
-            await _ensure_app_bridge_access(request, [tool_id], owner, None)
+            review, _ = await reviewed_bridge(tool_id)
+            async def current_access():
+                widget = await current_widget_session(context)
+                if not widget or not widget.mcp_apps_enabled or tool_id not in widget.mcp_app_tool_ids:
+                    return False
+                owner = await Users.get_user_by_id(widget.user_id)
+                if not owner or owner.role not in {'admin', 'user'} or (await reviewed_bridge(tool_id))[0] != review:
+                    return False
+                await _ensure_app_bridge_access(request, [tool_id], owner, None)
+                connect(context, Destination.TOOL, approved=bool(endpoint(review.destination)))
+                return True
+
+            arguments = {key: value for key, value in kwargs.items() if not key.startswith('__')}
+            await authorize_action(context, tool_id, review, function.__name__, 'model', schema, arguments,
+                                   current_access=current_access, turn=get_widget_turn(message_id))
 
         # Some Workspace bridges emit the HTML separately and return only text.
         # Intercept only this selected bridge's emitter, never arbitrary chat HTML.
@@ -138,7 +154,7 @@ def wrap_bridge(function, request, tool_id, message_id):
                             if isinstance(html, str):
                                 app_results.append(register_result(
                                     HTMLResponse(html), tool_id, request.state.widget_session_id,
-                                    get_widget_turn(message_id)))
+                                    get_widget_turn(message_id), review=review))
                     # Do not forward wrapper HTML (or its owner RPC token) to
                     # the normal emitter, chat history, or model context.
                     return
@@ -150,7 +166,7 @@ def wrap_bridge(function, request, tool_id, message_id):
         if app_results:
             return '\n'.join(dict.fromkeys(app_results))
         return register_result(result, tool_id, request.state.widget_session_id,
-                               get_widget_turn(message_id))
+                               get_widget_turn(message_id), review=review)
 
     return call
 

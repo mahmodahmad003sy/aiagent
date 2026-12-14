@@ -927,7 +927,9 @@ async def agenerate_openai_batch_embeddings(
     user: UserModel = None,
 ) -> list[list[float]]:
     from open_webui.utils.widget_security.budgets import meter_embedding, reported_usage, settle
+    from open_webui.utils.widget_security.connections import provider_connect
 
+    provider_connect()
     log.debug('agenerate_openai_batch_embeddings:model %s batch size: %s', model, len(texts))
     form_data = {'input': texts, 'model': model}
     if isinstance(RAG_EMBEDDING_PREFIX_FIELD_NAME, str) and isinstance(prefix, str):
@@ -1010,7 +1012,9 @@ async def agenerate_azure_openai_batch_embeddings(
     user: UserModel = None,
 ) -> list[list[float]]:
     from open_webui.utils.widget_security.budgets import meter_embedding, reported_usage, settle
+    from open_webui.utils.widget_security.connections import provider_connect
 
+    provider_connect()
     log.debug('agenerate_azure_openai_batch_embeddings:deployment %s batch size: %s', model, len(texts))
     form_data = {'input': texts}
     if isinstance(RAG_EMBEDDING_PREFIX_FIELD_NAME, str) and isinstance(prefix, str):
@@ -1088,7 +1092,9 @@ async def agenerate_ollama_batch_embeddings(
     user: UserModel = None,
 ) -> list[list[float]]:
     from open_webui.utils.widget_security.budgets import meter_embedding, reported_usage, settle
+    from open_webui.utils.widget_security.connections import provider_connect
 
+    provider_connect()
     log.debug('agenerate_ollama_batch_embeddings:model %s batch size: %s', model, len(texts))
     form_data = {'input': texts, 'model': model, 'truncate': True}
     if isinstance(RAG_EMBEDDING_PREFIX_FIELD_NAME, str) and isinstance(prefix, str):
@@ -1285,9 +1291,14 @@ def get_reranking_function(reranking_engine, reranking_model, reranking_function
     if reranking_function is None:
         return None
     if reranking_engine == 'external':
-        return lambda query, documents, user=None: reranking_function.predict(
-            [(query, doc.page_content) for doc in documents], user=user
-        )
+        def predict_external(query, documents, user=None):
+            from open_webui.utils.widget_security.connections import connect, effect_context
+            from open_webui.utils.widget_security.pipeline import Destination
+
+            connect(effect_context.get(), Destination.PROVIDER, approved=False)
+            return reranking_function.predict([(query, doc.page_content) for doc in documents], user=user)
+
+        return predict_external
     else:
 
         def predict(query, documents, user=None):

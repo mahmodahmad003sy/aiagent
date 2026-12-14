@@ -14,6 +14,7 @@ from pydantic import ValidationError, field_validator
 
 from test_apps_baseline import definitions, private_module
 from open_webui.utils.widget_security import budgets
+from open_webui.utils.widget_security.actions import ReviewedServer
 from open_webui.utils.widget_security.audit import WidgetAccessLogFilter, WidgetLogFilter, log
 from open_webui.utils.widget_security.context import Actor, build_context, widget_trace
 from open_webui.utils.widget_security.http import WidgetRoute, authorize, authorize_completion, authorize_tool, bind_context
@@ -48,6 +49,7 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
             'PublicWidgetSessionEndForm', 'create_public_widget_chat_message', 'end_public_widget_session',
             '_await_app_request',
         }, router=self.router, get_async_session=lambda: None, status=status, field_validator=field_validator,
+            Users=SimpleNamespace(get_user_by_id=AsyncMock(return_value=self.owner)),
             Attributes=Attributes, budgets=budgets,
             PUBLIC_WIDGET_CHAT_MESSAGE_LIMIT=PLATFORM_MESSAGE_LIMIT, PUBLIC_WIDGET_REQUEST_BODY_LIMIT=65536,
             _ensure_public_request_size=lambda *args: None, _get_public_widget=self.resolve_widget,
@@ -61,7 +63,16 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         app.include_router(self.router, prefix='/api/v1/widgets')
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://fixture')
         self.addAsyncCleanup(self.client.aclose)
-        module = SimpleNamespace(Valves=lambda **kwargs: None, _handle_app_request=self.tool, WIDGET_SESSION_ISOLATED=True)
+        destination = 'https://bridge.example.invalid/mcp'
+        review = ReviewedServer(destination=destination, actions={
+            'fixture_read': {'effect': 'read', 'visibility': ['app'], 'label': 'Read fixture',
+                             'arguments_schema': {'type': 'object', 'properties': {}}}})
+        module = SimpleNamespace(Valves=lambda **kwargs: None, _handle_app_request=self.tool,
+                                 WIDGET_SESSION_ISOLATED=True, WIDGET_REVIEWED_DESTINATION=destination)
+        for key, value in (('reviewed_bridge', (review, {})), ('load_reviewed_bridge', module)):
+            mocked = patch(f'open_webui.utils.widget_security.actions.{key}', AsyncMock(return_value=value))
+            mocked.start()
+            self.addCleanup(mocked.stop)
         self.modules = {
             'open_webui.utils.mcp.widget_bridges': self.bridges,
             'open_webui.utils.plugin': SimpleNamespace(get_tool_module_from_cache=AsyncMock(return_value=(module, None))),
@@ -87,13 +98,13 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         request.state.widget_session_id = self.session.id
         model_tool = AsyncMock(return_value='fixture-read')
         # The existing tool resolver supplies the selected tool descriptor to the dispatch function.
-        tool = {'tool_id': 'fixture-tool', 'callable': model_tool, 'type': 'local'}
+        tool = {'tool_id': 'fixture-tool', 'callable': model_tool, 'type': 'local', 'widget_dispatch_authorized': True}
         execute = definitions('utils/middleware.py', {'execute_tool_call'},
                               resolve_tool_call=lambda call, tools: None, JSONCodec=json,
                               authorize_tool=authorize_tool, completion_context=lambda request: request.state.widget_security_context,
                               is_saved_chat_id=lambda chat_id: True,
                               get_updated_tool_function=AsyncMock(return_value=model_tool))['execute_tool_call']
-        for allowed in (['execute'], []):
+        for allowed in (['execute', 'connect'], []):
             self.widget.security_policy = {'allowed_operations': allowed}
             bind_context(request, self.widget, Actor.VISITOR, session=self.session, turn_id='fixture-turn')
             with self.assertLogs(log, level='INFO') as captured:
@@ -103,9 +114,10 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.call_bridge()
             rows = [json.loads(row.getMessage()) for row in captured.records]
             decisions = [row for row in rows if row['reason'] != 'request_rejected']
-            self.assertEqual(len(decisions), 2)
-            self.assertEqual([(row['operation'], row['decision'], row['policy_revision']) for row in decisions],
-                             [('execute', 'allow' if allowed else 'deny', '1.4')] * 2)
+            execute_decisions = [row for row in decisions if row['operation'] == 'execute']
+            self.assertGreaterEqual(len(execute_decisions), 2)
+            self.assertEqual({(row['decision'], row['policy_revision']) for row in execute_decisions},
+                             {('allow' if allowed else 'deny', '1.4')})
             self.assertEqual(response.status_code, 200 if allowed else 403)
         model_tool.assert_awaited_once()
         self.tool.assert_awaited_once()

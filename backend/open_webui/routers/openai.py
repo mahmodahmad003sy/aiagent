@@ -1653,7 +1653,10 @@ async def generate_chat_completion(
         payload.pop('stream_options', None)
 
     from open_webui.utils.widget_security.budgets import meter_stream, reported_usage, reserve_chat, settle
+    from open_webui.utils.widget_security.connections import connect, effect_context
+    from open_webui.utils.widget_security.pipeline import Destination
 
+    connect(effect_context.get(), Destination.PROVIDER)
     budget_ticket = await reserve_chat(
         payload, 'responses' if is_responses else 'openai',
         external_tokens=getattr(request.state, 'widget_rag_tokens', 0),
