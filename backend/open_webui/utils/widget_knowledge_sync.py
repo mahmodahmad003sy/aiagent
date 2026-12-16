@@ -7,6 +7,7 @@ import hashlib
 import io
 import logging
 import os
+import re
 from typing import Optional
 
 from fastapi import HTTPException, Request, UploadFile
@@ -34,11 +35,15 @@ from open_webui.utils.widget_crawl_urls import (
     slugify,
     url_file_name,
 )
+from open_webui.utils.widget_shared_text import SharedText
 from starlette.datastructures import Headers
 
 log = logging.getLogger(__name__)
 
 NO_TEXT_MESSAGE = 'No extractable text found'
+
+# An email address, or a number long enough to be a phone number and not a range of years.
+CONTACT_DATA = re.compile(r'[^\s@]+@[^\s@]+\.\w|\d(?:[\s().-]*\d){8}')
 
 
 class SyncItemSkipped(Exception):
@@ -192,11 +197,13 @@ class KnowledgeSync:
         self.max_file_bytes = run.settings.max_file_size_mb * 1024 * 1024
         self.max_total_bytes = run.settings.max_total_size_mb * 1024 * 1024
         self.bytes_downloaded = 0
+        self.shared_text = SharedText({})
         self.progress = {
             'total': 0,
             'done': 0,
             'embedded': 0,
             'unchanged': 0,
+            'duplicate': 0,
             'removed': 0,
             'no_text': 0,
             'failed': 0,
@@ -230,12 +237,14 @@ class KnowledgeSync:
                 desired[key] = item.model_copy(update={'kind': 'resource'})
                 metadata_keys.add(key)
 
+        copies = self.separate_shared_text(desired)
+
         existing: dict[tuple[str, str], ChatWidgetKnowledgeItemModel] = {
             (knowledge_item.kind, knowledge_item.url): knowledge_item
             for knowledge_item in await ChatWidgetKnowledgeItems.get_items_by_widget_id(self.widget.id)
         }
 
-        self.progress['total'] = len(desired)
+        self.progress['total'] = len(desired) + len(copies)
         await self.save_progress()
 
         for key, knowledge_item in existing.items():
@@ -245,6 +254,12 @@ class KnowledgeSync:
             await remove_knowledge_file(knowledge_id, knowledge_item.file_id)
             await ChatWidgetKnowledgeItems.delete_item(knowledge_item.id)
             self.progress['removed'] += 1
+        await self.save_progress()
+
+        for item, original_url in copies:
+            await ChatWidgetCrawlItems.set_extract_status(item.id, 'duplicate', f'Same content as {original_url}')
+            self.progress['duplicate'] += 1
+            self.progress['done'] += 1
         await self.save_progress()
 
         file_outcomes = {}
@@ -261,12 +276,43 @@ class KnowledgeSync:
                 outcome, error = await self.sync_item(fetcher, knowledge_id, item, existing.get(key))
                 if key[0] == 'file':
                     file_outcomes[item.url] = outcome
-                if key not in metadata_keys or not item.selected:
+                # The shared text has no row of its own in the crawl results.
+                if key[0] != 'shared' and (key not in metadata_keys or not item.selected):
                     display_outcome = 'metadata_only' if key in metadata_keys and outcome in {'embedded', 'unchanged'} else outcome
                     await ChatWidgetCrawlItems.set_extract_status(item.id, display_outcome, error)
                 self.progress[outcome] += 1
                 self.progress['done'] += 1
                 await self.save_progress()
+
+    def separate_shared_text(
+        self, desired: dict[tuple[str, str], ChatWidgetCrawlItemModel]
+    ) -> list[tuple[ChatWidgetCrawlItemModel, str]]:
+        """Give the menus and footers documents of their own, and take out pages that then say the same as an earlier one.
+
+        Returns the pages taken out, each with the address of the page that stays. An untranslated language copy is the
+        usual case: both versions match a question equally well and take the places of other pages in the search results.
+        """
+        # Of equal pages the one closest to the start page stays, and the shorter address, which is the main language.
+        pages = {
+            item.url: item
+            for item in sorted(desired.values(), key=lambda item: (item.depth, len(item.url)))
+            if item.kind == 'page' and len((item.content_text or '').strip()) >= MIN_PAGE_TEXT_CHARS
+        }
+        self.shared_text = SharedText({url: item.content_text for url, item in pages.items()})
+
+        first_with: dict[tuple[Optional[str], str], str] = {}
+        copies = []
+        for url, item in pages.items():
+            body = self.shared_text.body(url)
+            if not body:
+                continue
+            original_url = first_with.setdefault((item.title, body), url)
+            if original_url != url:
+                copies.append((desired.pop(('page', url)), original_url))
+
+        for url, text in self.shared_text.documents.items():
+            desired[('shared', url)] = pages[url].model_copy(update={'kind': 'shared', 'content_text': text})
+        return copies
 
     async def sync_item(
         self,
@@ -315,9 +361,17 @@ class KnowledgeSync:
                 render_error = (self.run.progress or {}).get('render_error')
                 message = f'{NO_TEXT_MESSAGE}. {render_error}' if render_error else NO_TEXT_MESSAGE
                 raise SyncItemSkipped('no_text', message[:1000], True)
+            body = self.shared_text.body(item.url)
             title = item.title or item.url
-            document = f'Title: {title}\nURL: {item.url}\n\n{text}'
+            document = f'Title: {title}\nURL: {item.url}\n\n{text if body is None else body}'
             return page_document_filename(title, item.url), 'text/plain', document.encode('utf-8')
+
+        if item.kind == 'shared':
+            # The title decides how a small model reads the text: with "navigation" in it, the model often said that there is
+            # no contact information, although the address and the number stood right below.
+            title = 'Contact information' if CONTACT_DATA.search(item.content_text) else 'Website navigation'
+            document = f'Title: {title}\nURL: {item.url}\n\n{item.content_text}'
+            return page_document_filename('shared text', item.url), 'text/plain', document.encode('utf-8')
 
         if item.kind == 'resource':
             name = item.name or url_file_name(item.url)

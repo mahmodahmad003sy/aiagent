@@ -23,6 +23,7 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
     def setup_sync(self, selected=False):
         ns = {}
         isolated('backend/open_webui/utils/widget_crawl_urls.py', ns)
+        isolated('backend/open_webui/utils/widget_shared_text.py', ns)
         isolated('backend/open_webui/utils/widget_knowledge_sync.py', ns)
         self.item = Item(id='crawl', kind='file', url='https://example.com/download?id=9', name='Prices for 2000 products.pdf',
             title=None, file_type='pdf', size=8000, found_on='https://example.com/catalog', found_on_title='Catalog',
@@ -65,6 +66,44 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
         self.deleted.assert_not_awaited()
         self.assertIn('indexed separately', self.documents[0])
         ns['ChatWidgetCrawlItems'].set_extract_status.assert_awaited_once_with('crawl','embedded',None)
+
+    async def test_shared_text_with_contact_data_is_called_contact_information(self):
+        sync,_=self.setup_sync()
+        for text,title in [('Home\nsales@example.com','Contact information'),('Home\n+49 (30) 1234-567','Contact information'),
+                           ('Home\nCopyright 2001-2024','Website navigation')]:
+            item=Item(kind='shared',url='https://example.com/',content_text=text)
+            _,_,body=await sync.build_document(None,item)
+            self.assertTrue(body.decode().startswith(f'Title: {title}\n'),text)
+
+    async def test_menu_is_indexed_once_and_language_copies_are_left_out(self):
+        sync,ns=self.setup_sync()
+        def page(url,title,body,phone,depth=1):
+            text='\n'.join(['Home','Team',phone,body,'Imprint','Privacy','All rights reserved'])
+            return Item(id=url,kind='page',url=url,title=title,name=None,content_text=text,selected=True,status='ok',depth=depth)
+        pages=[page('https://example.com/','Start','Welcome to our company','Phone 123',0)]
+        for i in range(6):
+            pages.append(page(f'https://example.com/de/p{i}',f'P{i}',f'Own text of page {i}','Telefon 123'))
+            pages.append(page(f'https://example.com/p{i}',f'P{i}',f'Own text of page {i}','Phone 123'))
+        ns['ChatWidgetCrawlItems'].get_items_by_run_id=AsyncMock(return_value=pages)
+        documents={}
+        async def ingest(fetcher,knowledge,item,existing):
+            _,_,body=await sync.build_document(fetcher,item)
+            documents[(item.kind,item.url)]=body.decode()
+            return 'embedded',None
+        sync.sync_item=ingest
+        await sync.run_sync()
+
+        self.assertEqual({url for kind,url in documents if kind=='page'},{p.url for p in pages if '/de/' not in p.url})
+        self.assertEqual(documents[('page','https://example.com/p3')],'Title: P3\nURL: https://example.com/p3\n\nOwn text of page 3')
+        shared={url:text for (kind,url),text in documents.items() if kind=='shared'}
+        self.assertEqual(len(shared),2)
+        self.assertIn('Phone 123',shared['https://example.com/'])
+        self.assertTrue(shared['https://example.com/'].startswith('Title: Website navigation'))
+        self.assertIn('Telefon 123',next(text for url,text in shared.items() if '/de/' in url))
+        outcomes={call.args[0]:call.args[1:] for call in ns['ChatWidgetCrawlItems'].set_extract_status.await_args_list}
+        self.assertEqual(outcomes['https://example.com/de/p3'],('duplicate','Same content as https://example.com/p3'))
+        self.assertEqual(outcomes['https://example.com/'],('embedded',None))
+        self.assertEqual(sync.progress['done'],sync.progress['total'])
 
 class SourceTests(unittest.TestCase):
     def setUp(self):

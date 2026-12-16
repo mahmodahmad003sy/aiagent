@@ -27,6 +27,7 @@ from open_webui.retrieval.web.utils import (
     validate_url,
 )
 from open_webui.utils.widget_crawl_fetch import widget_http_session
+from open_webui.utils.widget_crawl_clicks import INCOMPLETE_WARNING, INIT_SCRIPT, ClickDiscovery, blocks_request, new_guard, refuse
 from open_webui.utils.widget_crawl_discovery import json_links, discovery_html
 from open_webui.utils.widget_crawl_urls import MAX_REDIRECTS, MIN_PAGE_TEXT_CHARS, MAX_LINKED_ITEMS, CONTENT_TYPE_TO_FILE_TYPE
 
@@ -56,13 +57,18 @@ _APP_ROOT_RE = re.compile(
     re.IGNORECASE,
 )
 _MODULE_SCRIPT_RE = re.compile(r'<script[^>]+type=["\']module["\']', re.IGNORECASE)
+# Controls that may open pages without a URL. Without any script on the page they cannot do that.
+_CLICKABLE_RE = re.compile(r'<button\b|\brole=["\'](?:button|link|tab|menuitem)["\']|\bonclick\s*=', re.IGNORECASE)
+_SCRIPT_RE = re.compile(r'<script\b|\bonclick\s*=', re.IGNORECASE)
 
 
-def needs_rendering(mode: str, html: str, text: str) -> bool:
+def needs_rendering(mode: str, html: str, text: str, click_discovery: bool = False) -> bool:
     """Decide whether a page fetched over plain HTTP should be loaded again in the browser."""
     if mode == 'never':
         return False
     if mode == 'always':
+        return True
+    if click_discovery and _CLICKABLE_RE.search(html) and _SCRIPT_RE.search(html):
         return True
     if len(text.strip()) < MIN_PAGE_TEXT_CHARS:
         return True
@@ -83,6 +89,10 @@ def needs_rendering(mode: str, html: str, text: str) -> bool:
     return bool(_APP_ROOT_RE.search(html) and _MODULE_SCRIPT_RE.search(html) and len(text.strip()) < 500)
 
 
+CONNECT_SECONDS = 5
+CONNECT_RETRIES = 2
+
+
 @dataclass
 class RenderResult:
     url: str
@@ -96,9 +106,11 @@ class RenderResult:
 class CrawlRenderer:
     """Lazily started headless browser shared by all pages of one crawl run."""
 
-    def __init__(self, timeout_seconds: int):
+    def __init__(self, timeout_seconds: int, click_discovery: bool = False, could_be_crawled=None):
+        self.clicks = ClickDiscovery(could_be_crawled) if click_discovery else None
         self.timeout_ms = timeout_seconds * 1000
-        self.timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        # A connection that does not open within a few seconds is retried instead of waiting for the whole timeout.
+        self.timeout = aiohttp.ClientTimeout(total=timeout_seconds, sock_connect=min(CONNECT_SECONDS, timeout_seconds))
         self.available: Optional[bool] = None
         self.error: Optional[str] = None
         self.engine: Optional[str] = None
@@ -178,19 +190,29 @@ class CrawlRenderer:
         if not await self._start():
             return RenderResult(url=url, status='unavailable', error=self.error)
 
-        context = await self._browser.new_context(java_script_enabled=True, service_workers='block')
+        context = await self._browser.new_context(java_script_enabled=True, service_workers='block', accept_downloads=False)
         # Pages render in parallel, so each counts its own downloads.
         downloaded = [0]
         discovered_links = {}
         failed_resources: list[str] = []
         try:
+            if self.clicks:
+                await context.add_init_script(INIT_SCRIPT)
             page = await context.new_page()
+            guard = new_guard(page)
+            # Requests still open; click discovery waits for the app to finish what a click started.
+            inflight: set = set()
+            # Images, media and fonts are never fetched, so they are not work a click waits for.
+            page.on('request', lambda request: request.resource_type in BLOCKED_RESOURCE_TYPES or inflight.add(request))
+            page.on('requestfinished', lambda request: inflight.discard(request))
+            page.on('requestfailed', lambda request: inflight.discard(request))
+            page.on('dialog', lambda dialog: asyncio.ensure_future(dialog.dismiss()))
             def record_failure(request):
                 if request.resource_type in {'document', 'script', 'stylesheet', 'fetch', 'xhr'} and len(failed_resources) < 3:
                     address = urlsplit(request.url)._replace(query='', fragment='').geturl()
                     failed_resources.append(address)
             page.on('requestfailed', record_failure)
-            await page.route('**/*', lambda route: self._intercept(route, downloaded, discovered_links))
+            await page.route('**/*', lambda route: self._intercept(route, downloaded, discovered_links, guard))
             await page.route_web_socket('**/*', lambda ws_route: ws_route.close())
 
             try:
@@ -223,13 +245,39 @@ class CrawlRenderer:
             unresolved = await page.locator('button:not([disabled]), [role="button"], [role="link"]:not(a), [onclick]').evaluate_all(
                 "els => els.filter(e => !e.closest('form') && !e.querySelector('a[href]') && !e.hasAttribute('data-href') && !e.hasAttribute('data-url')).length"
             )
-            if unresolved:
+            if unresolved and not self.clicks:
                 self.discovery_warnings.add('Some pages contain interactive controls without declared URLs. Click-only navigation or downloads may require additional page URLs or a site integration.')
+            # The page's own content is taken before any click; clicks only add the URLs they lead to.
             html = await page.content()
+            rendered_url = page.url
+            if self.clicks:
+                async def reload() -> bool:
+                    try:
+                        await page.goto(rendered_url, wait_until='commit', timeout=self.timeout_ms)
+                        # A new document: what it sends while loading is an ordinary page view again.
+                        guard['read_only'] = False
+                        await page.wait_for_load_state('domcontentloaded', timeout=self.timeout_ms)
+                    except Exception as e:
+                        log.info('Widget crawl click discovery: reloading %s failed: %s', rendered_url, e)
+                        return False
+                    await self._settle(page)
+                    return True
+                try:
+                    for link, label in (await self.clicks.discover(page, rendered_url, guard, inflight, reload)).items():
+                        if len(discovered_links) >= MAX_LINKED_ITEMS:
+                            break
+                        discovered_links.setdefault(link, label)
+                except Exception as e:
+                    self.clicks.pages_incomplete += 1
+                    self.clicks.warnings.add(INCOMPLETE_WARNING)
+                    log.info('Widget crawl click discovery stopped on %s: %s', rendered_url, e)
+                finally:
+                    guard['clicking'] = False
+                self.discovery_warnings |= self.clicks.warnings
             html += discovery_html(discovered_links)
             self.pages_rendered += 1
             return RenderResult(
-                url=page.url, status='ok', http_status=response.status, html=html, bytes_downloaded=downloaded[0],
+                url=rendered_url, status='ok', http_status=response.status, html=html, bytes_downloaded=downloaded[0],
                 error=('Page resources failed to load: ' + ', '.join(failed_resources)) if failed_resources else None,
             )
         except Exception as e:
@@ -256,10 +304,14 @@ class CrawlRenderer:
         except Exception:
             pass
 
-    async def _intercept(self, route, downloaded: list[int], discovered_links: dict | None = None) -> None:
+    async def _intercept(self, route, downloaded: list[int], discovered_links: dict | None = None,
+                         guard: dict | None = None) -> None:
         request = route.request
         if request.resource_type in BLOCKED_RESOURCE_TYPES or not request.url.startswith(('http://', 'https://')):
             await route.abort()
+            return
+        if blocks_request(guard, request):
+            await refuse(route)
             return
 
         cacheable = request.method == 'GET' and request.resource_type in CACHED_RESOURCE_TYPES
@@ -280,15 +332,24 @@ class CrawlRenderer:
                 stage = 'URL validation'
                 await asyncio.to_thread(validate_url, current)
                 stage = 'resource download'
-                async with self._session.request(
-                    request.method,
-                    current,
-                    headers=headers,
-                    data=post_data,
-                    allow_redirects=False,
-                    timeout=self.timeout,
-                    ssl=AIOHTTP_CLIENT_SESSION_SSL,
-                ) as response:
+                # Unstable networks drop some connections; reading requests are tried again.
+                for attempt in range(CONNECT_RETRIES + 1):
+                    try:
+                        response = await self._session.request(
+                            request.method,
+                            current,
+                            headers=headers,
+                            data=post_data,
+                            allow_redirects=False,
+                            timeout=self.timeout,
+                            ssl=AIOHTTP_CLIENT_SESSION_SSL,
+                        )
+                        break
+                    except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
+                        if request.method not in ('GET', 'HEAD') or attempt == CONNECT_RETRIES:
+                            raise
+                        await asyncio.sleep(0.5 * (attempt + 1))
+                async with response:
                     stage = 'resource body'
                     location = response.headers.get('Location')
                     if response.status in REDIRECT_STATUSES and location:

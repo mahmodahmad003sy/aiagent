@@ -71,6 +71,7 @@
 		embedded: 'Embedded',
 		metadata_only: 'Metadata indexed (content excluded)',
 		unchanged: 'Embedded (unchanged)',
+		duplicate: 'Not embedded (same content as another page)',
 		no_text: 'No extractable text found',
 		failed: 'Extraction failed',
 		skipped_limit: 'Skipped (total size limit)'
@@ -729,7 +730,7 @@
 							</select>
 							<div class="mt-1 text-xs text-gray-500">
 								{$i18n.t(
-									'Sites built with React, Vite or Vue send an empty page and draw the text with JavaScript. Those pages are loaded in a headless browser.'
+									'Auto loads a page in a headless browser when it needs JavaScript, and also finds pages that open only from buttons or cards. Always does this for every page. Never reads the plain HTML only, so such pages are missed.'
 								)}
 							</div>
 						</label>
@@ -930,7 +931,8 @@
 								{#if !extendActive && resultsRun.extend_status !== 'failed'}
 									· {$i18n.t('Embedded')}: {resultsRun.extend_progress?.embedded ?? 0} · {$i18n.t(
 										'Unchanged'
-									)}: {resultsRun.extend_progress?.unchanged ?? 0} · {$i18n.t('Removed')}:
+									)}: {resultsRun.extend_progress?.unchanged ?? 0} · {$i18n.t('Duplicates')}:
+									{resultsRun.extend_progress?.duplicate ?? 0} · {$i18n.t('Removed')}:
 									{resultsRun.extend_progress?.removed ?? 0} · {$i18n.t('No text')}:
 									{resultsRun.extend_progress?.no_text ?? 0} · {$i18n.t('Failed')}:
 									{resultsRun.extend_progress?.failed ?? 0} · {$i18n.t('Skipped')}:

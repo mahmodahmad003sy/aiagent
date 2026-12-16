@@ -20,7 +20,8 @@ tree = ast.parse((UTILS / 'widget_crawl_render.py').read_text(encoding='utf8'))
 render_ns = {'re': re, 'MIN_PAGE_TEXT_CHARS': 30,
              '_APP_ROOT_RE': re.compile(r'<div id="root"></div>'),
              '_MODULE_SCRIPT_RE': re.compile(r'<script type="module"')}
-exec(compile(ast.Module(body=[n for n in tree.body if getattr(n, 'name', '') == 'needs_rendering'], type_ignores=[]), 'render', 'exec'), render_ns)
+exec(compile(ast.Module(body=[n for n in tree.body if getattr(n, 'name', '') == 'needs_rendering' or (
+    isinstance(n, ast.Assign) and n.targets[0].id in {'_CLICKABLE_RE', '_SCRIPT_RE'})], type_ignores=[]), 'render', 'exec'), render_ns)
 
 class DiscoveryTests(unittest.TestCase):
     def test_service_cards_keep_distinct_query_ids_with_visible_text(self):
@@ -97,6 +98,15 @@ class GenericDiscoveryTests(unittest.TestCase):
         html = '<a href="/">Home</a><script id="__NEXT_DATA__">{}</script><main>Content</main>'
         self.assertTrue(render_ns['needs_rendering']('auto', html, 'Visible content ' * 100))
         self.assertFalse(render_ns['needs_rendering']('never', html, 'Visible content ' * 100))
+
+    def test_auto_opens_pages_whose_buttons_may_lead_somewhere(self):
+        needs, text = render_ns['needs_rendering'], 'Visible content ' * 100
+        with_script = '<button>More</button><script src=app.js></script>'
+        self.assertTrue(needs('auto', with_script, text, True))
+        self.assertFalse(needs('auto', with_script, text, False))
+        self.assertFalse(needs('never', with_script, text, True))
+        # Without a script a button cannot open anything.
+        self.assertFalse(needs('auto', '<button>More</button>', text, True))
 
     def test_api_documents_on_unrelated_host(self):
         data = {'documents': [{'contentUrl': 'https://cdn.example/guide.pdf', 'title': 'Manual'},

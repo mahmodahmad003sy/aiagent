@@ -37,7 +37,7 @@ export type CrawlSettings = {
 	render_js: CrawlRenderMode;
 };
 
-// Must match backend ChatWidgetCrawlSettings defaults exactly.
+// Must match backend ChatWidgetCrawlSettings defaults exactly. The backend also has click_discovery, which is not a user setting.
 export const DEFAULT_CRAWL_SETTINGS: CrawlSettings = {
 	crawl_provider: 'standard',
 	vip_wait_selector: '',

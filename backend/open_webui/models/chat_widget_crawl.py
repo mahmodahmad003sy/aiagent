@@ -80,6 +80,9 @@ class ChatWidgetCrawlSettings(BaseModel):
     request_delay_ms: int = Field(default=500, ge=0, le=10000)
     max_concurrency: int = Field(default=2, ge=1, le=5)
     render_js: CrawlRenderMode = 'auto'
+    # Internal, not shown to users: the crawler clicks controls without a URL whenever it renders a page. False turns that
+    # off for one widget; WIDGET_CRAWL_CLICK_DISCOVERY=false turns it off for the whole server.
+    click_discovery: bool = True
 
     @field_validator('start_url')
     @classmethod

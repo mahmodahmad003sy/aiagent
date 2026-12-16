@@ -637,6 +637,9 @@ if AIOHTTP_CLIENT_STREAM_IDLE_TIMEOUT is not None and AIOHTTP_CLIENT_STREAM_IDLE
 # When "True", falls back to AIOHTTP_CLIENT_SSL_CERT_FILE if set.
 AIOHTTP_CLIENT_SESSION_SSL = _parse_ssl_env(os.getenv('AIOHTTP_CLIENT_SESSION_SSL', 'True'))
 
+# The widget crawler clicks buttons and cards without a URL to find the pages they open. False turns this off for all widgets.
+WIDGET_CRAWL_CLICK_DISCOVERY = os.getenv('WIDGET_CRAWL_CLICK_DISCOVERY', 'True').lower() == 'true'
+
 SEARXNG_CLIENT_CERT_FILE = os.getenv('SEARXNG_CLIENT_CERT_FILE', '').strip()
 SEARXNG_CLIENT_KEY_FILE = os.getenv('SEARXNG_CLIENT_KEY_FILE', '').strip()
 

@@ -206,6 +206,11 @@ async def save_crawl_config(
     await _ensure_url_allowed(form_data.start_url)
     for url in form_data.extra_urls:
         await _ensure_url_allowed(url)
+    if 'click_discovery' not in form_data.model_fields_set:
+        # The settings form does not send this internal setting; saving the form must not turn it on again.
+        saved = await ChatWidgetCrawlConfigs.get_by_widget_id(widget.id, db=db)
+        if saved:
+            form_data.click_discovery = saved.settings.click_discovery
     return await ChatWidgetCrawlConfigs.upsert(widget.id, form_data, db=db)
 
 

@@ -13,6 +13,8 @@ from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from starlette.responses import FileResponse
 
+from open_webui.utils.widget_crawl_duplicates import DuplicatePages
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -41,6 +43,27 @@ class SourcesTests(unittest.IsolatedAsyncioTestCase):
         for urls in [['file:///secret'], ['https://other.example/' + str(i) for i in range(51)]]:
             with self.assertRaises(ValidationError):
                 self.ns['ChatWidgetCrawlSettings'](start_url='https://main.example', extra_urls=urls)
+
+    async def test_same_page_under_two_addresses_is_stored_once_and_its_links_are_kept(self):
+        load('backend/open_webui/utils/widget_crawler.py', {'new_item', 'WidgetCrawler'}, self.ns)
+        settings = self.ns['ChatWidgetCrawlSettings'](start_url='https://main.example', respect_robots=False)
+        crawler = self.ns['WidgetCrawler']('run', settings, asyncio.Event())
+        body = chr(10).join(f'line {i}' for i in range(10))
+        pages = {
+            'https://main.example/p?from=Home': SimpleNamespace(title='P', text=body, canonical=None, links=[]),
+            'https://main.example/p?from=Menu': SimpleNamespace(title='P', text=body + chr(10) + 'late block', canonical=None,
+                links=[SimpleNamespace(url='https://main.example/next', text='', context='')]),
+        }
+        self.ns.update(decode_html=lambda *args: '', parse_html_page=lambda html, url: pages[url])
+        crawler.render_if_needed = AsyncMock(side_effect=lambda html, page, url: page)
+        crawler.fetcher = SimpleNamespace(fetch=AsyncMock(side_effect=lambda url, **kw: SimpleNamespace(
+            url=url, status='ok', body=b'<html>Text</html>', content_type='text/html', http_status=200, content_length=20)))
+        for url in pages:
+            links, _ = await crawler.crawl_page((url, None, None), 0)
+        self.assertEqual([link[0] for link in links], ['https://main.example/next'])
+        self.assertEqual(list(crawler.items), ['https://main.example/p?from=Home'])
+        self.assertIn('late block', crawler.items['https://main.example/p?from=Home']['content_text'])
+        self.assertEqual(crawler.progress['duplicates_skipped'], 1)
 
     async def test_explicit_external_page_does_not_follow_links(self):
         load('backend/open_webui/utils/widget_crawler.py', {'new_item', 'WidgetCrawler'}, self.ns)

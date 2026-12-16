@@ -9,9 +9,11 @@ from typing import Optional
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
+from open_webui.env import WIDGET_CRAWL_CLICK_DISCOVERY
 from open_webui.utils.widget_crawl_next_data import extract_metasolutions_page
 from open_webui.utils.widget_crawl_discovery import html_data_links
 from open_webui.models.chat_widget_crawl import ChatWidgetCrawlItems, ChatWidgetCrawlRuns, ChatWidgetCrawlSettings
+from open_webui.utils.widget_crawl_duplicates import DuplicatePages
 from open_webui.utils.widget_crawl_fetch import CrawlFetcher, FetchResult
 from open_webui.utils.widget_crawl_vip import fetch_vip
 from open_webui.utils.widget_crawl_render import CrawlRenderer, needs_rendering
@@ -201,6 +203,7 @@ class WidgetCrawler:
         self.max_file_bytes = settings.max_file_size_mb * 1024 * 1024
         self.items: dict[str, dict] = {}
         self.seen: set[str] = set()
+        self.duplicates = DuplicatePages()
         self.files_to_probe: list[str] = []
         self.pages_attempted = 0
         self.linked_count = 0
@@ -225,12 +228,27 @@ class WidgetCrawler:
             'errors': counts['error'],
             'pages_attempted': self.pages_attempted,
             'queued': self.queued,
+            'duplicates_skipped': self.duplicates.skipped,
             'bytes_downloaded': self.bytes_downloaded,
             'limit_reached': self.limit_reached,
             'rendered': self.renderer.pages_rendered if self.renderer else 0,
             'render_error': self.renderer.error if self.renderer else None,
             'discovery_warnings': sorted(getattr(self.renderer, 'discovery_warnings', set())),
+            'click_pages': self.renderer.clicks.pages_clicked if self.renderer and self.renderer.clicks else 0,
+            'click_pages_incomplete': self.renderer.clicks.pages_incomplete if self.renderer and self.renderer.clicks else 0,
         }
+
+    @property
+    def clicks_controls(self) -> bool:
+        """Clicking follows from rendering. It can be turned off on the server, and for one widget, but not in the UI."""
+        return WIDGET_CRAWL_CLICK_DISCOVERY and self.settings.click_discovery and self.settings.render_js != 'never'
+
+    def could_be_crawled(self, url: str) -> bool:
+        return (
+            not self.settings.same_domain_only
+            or is_same_site(url, self.start_url)
+            or classify_url(url, self.settings.allowed_file_types)[0] != 'page'
+        )
 
     def check_cancel(self) -> None:
         if self.cancel_event.is_set():
@@ -248,7 +266,7 @@ class WidgetCrawler:
     async def crawl(self) -> None:
         async with (
             CrawlFetcher(self.settings.request_timeout, self.settings.request_delay_ms, self.settings.max_retries) as fetcher,
-            CrawlRenderer(self.settings.request_timeout) as renderer,
+            CrawlRenderer(self.settings.request_timeout, self.clicks_controls, self.could_be_crawled) as renderer,
         ):
             self.fetcher = fetcher
             self.renderer = renderer
@@ -458,6 +476,10 @@ class WidgetCrawler:
             self.set_limit('max_total_size')
             return [], False
 
+        if url not in self.extra_urls and self.duplicates.known(url):
+            self.duplicates.skipped += 1
+            return [], False
+
         self.pages_attempted += 1
         if self.pages_attempted % 10 == 0:
             await self.save_progress()
@@ -531,18 +553,25 @@ class WidgetCrawler:
             return [candidate for link in page.links if (candidate := self.handle_link(
                 link.url, depth + 1, final_url, title, link.text, link.context, getattr(link, 'download', False)
             ))], True
-        self.items[final_url] = new_item(
-            'page',
-            final_url,
-            title=title,
-            size=len(result.body),
-            depth=depth,
-            found_on=found_on,
-            found_on_title=found_on_title,
-            status='ok',
-            http_status=result.http_status,
-            content_text=page.text,
-        )
+        original = self.items.get(self.duplicates.add(final_url, page.text) or '')
+        if original:
+            # The same page under another address: keep one copy, the more complete one. Its links still count.
+            self.duplicates.skipped += 1
+            if len(page.text) > len(original['content_text'] or ''):
+                original['content_text'] = page.text
+        else:
+            self.items[final_url] = new_item(
+                'page',
+                final_url,
+                title=title,
+                size=len(result.body),
+                depth=depth,
+                found_on=found_on,
+                found_on_title=found_on_title,
+                status='ok',
+                http_status=result.http_status,
+                content_text=page.text,
+            )
 
         if url in self.extra_urls:
             return [], True
@@ -575,7 +604,7 @@ class WidgetCrawler:
 
     async def render_if_needed(self, html: str, page: ParsedPage, url: str) -> ParsedPage:
         """Load client-rendered pages (React, Vite, Vue...) in a browser; keep the plain HTML result otherwise."""
-        if not needs_rendering(self.settings.render_js, html, page.text):
+        if not needs_rendering(self.settings.render_js, html, page.text, self.clicks_controls):
             return page
 
         rendered = await self.renderer.render(url)
