@@ -114,6 +114,27 @@ export type ChatWidget = {
 	updated_at: number;
 };
 
+export type WidgetPolicy = {
+	allowed_topics?: string[] | null;
+	allowed_jurisdictions?: string[] | null;
+	allowed_operations?: string[] | null;
+	allowed_knowledge_items?: string[] | null;
+	allowed_actions?: string[] | null;
+	max_message_chars?: number | null;
+	max_turns_per_minute?: number | null;
+	scope_notices?: Partial<Record<'refusal_en' | 'refusal_ar' | 'clarification_en' | 'clarification_ar', string | null>>;
+};
+
+export type WidgetSecurity = {
+	policy: WidgetPolicy | null;
+	revision: number;
+	limits: { message_chars: number; turns_per_minute: number; effective_turns_per_minute: number };
+	usage: { turns: number; minute_ends_at: number; charged_microdollars_today: number };
+	actions: { key: string; label: string }[];
+	sources: { key: string; label: string }[];
+	history: { revision: number; changed_at: number; changed_fields: string[] }[];
+};
+
 export type ChatWidgetForm = {
 	name: string;
 	model_id: string;
@@ -170,6 +191,14 @@ const parseError = async (res: Response) => {
 	} catch {
 		return res.statusText;
 	}
+};
+
+export const getWidgetSecurity = async (token: string, id: string): Promise<WidgetSecurity> => {
+	const response = await fetch(`${WEBUI_API_BASE_URL}/widgets/${encodeURIComponent(id)}/security`, {
+		headers: { authorization: `Bearer ${token}` }
+	});
+	if (!response.ok) throw await parseError(response);
+	return response.json();
 };
 
 export const getChatWidgets = async (token: string = ''): Promise<ChatWidget[]> => {
@@ -229,7 +258,7 @@ export const createChatWidget = async (
 export const updateChatWidget = async (
 	token: string = '',
 	id: string,
-	widget: Partial<ChatWidgetForm>
+	widget: Partial<ChatWidgetForm> & { security_policy?: WidgetPolicy | null; expected_policy_revision?: number }
 ): Promise<ChatWidget> => {
 	let error = null;
 

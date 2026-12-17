@@ -12,7 +12,7 @@ from typing import Any, Literal, Optional
 from open_webui.internal.db import Base, get_async_db_context
 from open_webui.utils.widget_security.identity import canonical_origin
 from open_webui.utils.widget_security.policy import PolicyOverride
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import JSON, BigInteger, Boolean, Column, ForeignKey, Index, String, Text, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +23,22 @@ class WidgetBudgetLedger(Base):
     owner_key = Column(String(64), primary_key=True)
     touched = Column(BigInteger, nullable=False)
     state = Column(JSON, nullable=False)
+
+
+class WidgetPolicyChange(Base):
+    __tablename__ = 'widget_policy_change'
+
+    widget_id = Column(Text, ForeignKey('chat_widget.id', ondelete='CASCADE'), primary_key=True)
+    revision = Column(BigInteger, primary_key=True)
+    actor_id = Column(Text, nullable=False)
+    changed_at = Column(BigInteger, nullable=False)
+    previous_policy = Column(JSON(none_as_null=True), nullable=True)
+    policy = Column(JSON(none_as_null=True), nullable=True)
+    changed_fields = Column(JSON, nullable=False)
+
+
+class WidgetPolicyConflict(Exception):
+    pass
 
 
 class WidgetActionApproval(Base):
@@ -269,6 +285,7 @@ class ChatWidgetMessage(Base):
     error = Column(JSON, nullable=True)
     usage = Column(JSON, nullable=True)
     approved_source_urls = Column(JSON, nullable=True)
+    approved_evidence_ids = Column(JSON, nullable=True)
     approved_scope = Column(JSON(none_as_null=True), nullable=True)
     content_policy_revision = Column(Text, nullable=True)
     created_at = Column(BigInteger, nullable=False, index=True)
@@ -364,6 +381,7 @@ class ChatWidgetMessageModel(BaseModel):
     error: Optional[dict | str] = None
     usage: Optional[dict] = None
     approved_source_urls: list[str] | None = None
+    approved_evidence_ids: list[str] | None = Field(default=None, exclude=True)
     content_policy_revision: str | None = Field(default=None, exclude=True)
     created_at: int
     updated_at: int
@@ -413,7 +431,14 @@ class ChatWidgetUpdateForm(BaseModel):
     session_idle_minutes: Optional[int] = Field(default=None, ge=0, le=MAX_SESSION_IDLE_MINUTES)
     debug_logs: Optional[bool] = None
     security_policy: PolicyOverride | None = None
+    expected_policy_revision: int | None = Field(default=None, strict=True, ge=0)
     model_config = ConfigDict(extra='forbid')
+
+    @model_validator(mode='after')
+    def require_policy_revision(self):
+        if 'security_policy' in self.model_fields_set and self.expected_policy_revision is None:
+            raise ValueError('Policy changes require the expected revision')
+        return self
 
     @field_validator('allowed_domains')
     @classmethod
@@ -447,6 +472,7 @@ class ChatWidgetMessageForm(BaseModel):
     error: Optional[dict | str] = None
     usage: Optional[dict] = None
     approved_source_urls: list[str] | None = None
+    approved_evidence_ids: list[str] | None = None
     model_config = ConfigDict(extra='forbid')
 
 
@@ -469,6 +495,11 @@ class ChatWidgetTable:
                 **form_data.model_dump(mode='json'),
             )
             db.add(widget)
+            if form_data.security_policy is not None:
+                await db.flush()
+                policy = form_data.security_policy.model_dump(mode='json', exclude_none=True)
+                db.add(WidgetPolicyChange(widget_id=widget.id, revision=1, actor_id=user_id, changed_at=now,
+                                          policy=policy, changed_fields=sorted(policy)))
             await db.commit()
             await db.refresh(widget)
             return ChatWidgetModel.model_validate(widget)
@@ -519,21 +550,45 @@ class ChatWidgetTable:
         user_id: str,
         form_data: ChatWidgetUpdateForm,
         db: Optional[AsyncSession] = None,
+        *,
+        actor_id: str | None = None,
     ) -> Optional[ChatWidgetModel]:
         async with get_async_db_context(db) as db:
-            result = await db.execute(select(ChatWidget).filter_by(id=id, user_id=user_id))
+            data = form_data.model_dump(mode='json', exclude_unset=True, exclude={'expected_policy_revision'})
+            if form_data.expected_policy_revision is not None:
+                claim = await db.execute(update(ChatWidget).where(
+                    ChatWidget.id == id, ChatWidget.user_id == user_id,
+                    ChatWidget.security_policy_revision == form_data.expected_policy_revision,
+                ).values(id=ChatWidget.id))
+                if claim.rowcount != 1:
+                    exists = await db.scalar(select(ChatWidget.id).filter_by(id=id, user_id=user_id))
+                    await db.rollback()
+                    if exists:
+                        raise WidgetPolicyConflict()
+                    return None
+            result = await db.execute(select(ChatWidget).filter_by(id=id, user_id=user_id)
+                                      .execution_options(populate_existing=True))
             widget = result.scalars().first()
             if not widget:
                 return None
 
-            data = form_data.model_dump(mode='json', exclude_unset=True)
             scope_fields = {'enabled', 'model_id', 'allowed_domains', 'mcp_enabled', 'mcp_tool_ids',
                             'mcp_apps_enabled', 'mcp_app_tool_ids', 'security_policy'}
             if any(key in scope_fields and value != getattr(widget, key) for key, value in data.items()):
                 widget.session_epoch = ChatWidget.session_epoch + 1
             if 'security_policy' in data:
-                # Increment in SQL so concurrent writers cannot publish distinct policies at the same revision.
-                widget.security_policy_revision = ChatWidget.security_policy_revision + 1
+                previous = widget.security_policy or {}
+                policy = data['security_policy'] or {}
+                if form_data.expected_policy_revision is None:
+                    raise WidgetPolicyConflict()
+                widget.security_policy_revision += 1
+                widget.session_epoch = ChatWidget.session_epoch + 1
+                db.add(WidgetPolicyChange(
+                    widget_id=id, revision=widget.security_policy_revision, actor_id=actor_id or user_id,
+                    changed_at=int(time.time()), previous_policy=widget.security_policy, policy=data['security_policy'],
+                    changed_fields=sorted(key for key in previous.keys() | policy.keys()
+                                          if previous.get(key) != policy.get(key)),
+                ))
             for key, value in data.items():
                 setattr(widget, key, value)
             widget.updated_at = int(time.time())

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextvars import ContextVar
 from typing import Literal, Optional
 
 from open_webui.internal.db import Base, get_async_db_context
@@ -24,12 +25,15 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    text,
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 ACTIVE_STATUSES = ('pending', 'running')
+ACTIVE_CRAWL_SQL = "status IN ('pending', 'running') OR extend_status IN ('pending', 'running')"
+crawl_attempt = ContextVar('widget_crawl_attempt', default=None)
 CrawlFileType = Literal['pdf', 'docx', 'xlsx', 'csv', 'txt', 'pptx']
 # auto: render in a browser only pages whose HTML has no text (React/Vite/Vue apps).
 CrawlRenderMode = Literal['auto', 'always', 'never']
@@ -141,6 +145,7 @@ class ChatWidgetCrawlRun(Base):
     error = Column(Text, nullable=True)
     cancel_requested = Column(Boolean, nullable=False, default=False)
     heartbeat_at = Column(BigInteger, nullable=True)
+    attempt_id = Column(Text, nullable=True)
     started_at = Column(BigInteger, nullable=True)
     finished_at = Column(BigInteger, nullable=True)
     extend_status = Column(Text, nullable=True)
@@ -150,7 +155,11 @@ class ChatWidgetCrawlRun(Base):
     extend_finished_at = Column(BigInteger, nullable=True)
     created_at = Column(BigInteger, nullable=False)
 
-    __table_args__ = (Index('ix_chat_widget_crawl_run_widget_created', 'widget_id', 'created_at'),)
+    __table_args__ = (
+        Index('ix_chat_widget_crawl_run_widget_created', 'widget_id', 'created_at'),
+        Index('uq_chat_widget_active_crawl', 'widget_id', unique=True,
+              sqlite_where=text(ACTIVE_CRAWL_SQL), postgresql_where=text(ACTIVE_CRAWL_SQL)),
+    )
 
 
 class ChatWidgetCrawlItem(Base):
@@ -202,6 +211,25 @@ class ChatWidgetKnowledgeItem(Base):
     )
 
 
+class ChatWidgetEvidence(Base):
+    __tablename__ = 'chat_widget_evidence'
+
+    id = Column(Text, primary_key=True)
+    widget_id = Column(Text, ForeignKey('chat_widget.id', ondelete='CASCADE'), nullable=False, index=True)
+    collection_id = Column(Text, nullable=False)
+    item_key = Column(Text, nullable=False)
+    kind = Column(Text, nullable=False)
+    content_hash = Column(Text, nullable=False)
+    policy_revision = Column(Text, nullable=False)
+    scanner_version = Column(Text, nullable=False)
+    file_id = Column(Text, nullable=True, index=True)
+    source_urls = Column(JSON, nullable=False)
+    status = Column(Text, nullable=False)
+    reason = Column(Text, nullable=False)
+    created_at = Column(BigInteger, nullable=False)
+    updated_at = Column(BigInteger, nullable=False)
+
+
 ####################
 # Pydantic models
 ####################
@@ -229,6 +257,7 @@ class ChatWidgetCrawlRunModel(BaseModel):
     error: Optional[str] = None
     cancel_requested: bool = False
     heartbeat_at: Optional[int] = None
+    attempt_id: str | None = Field(default=None, exclude=True)
     started_at: Optional[int] = None
     finished_at: Optional[int] = None
     extend_status: Optional[str] = None
@@ -337,10 +366,20 @@ class ChatWidgetCrawlConfigTable:
 
 
 class ChatWidgetCrawlRunTable:
-    async def _update(self, id: str, values: dict, db: Optional[AsyncSession] = None) -> Optional[ChatWidgetCrawlRunModel]:
+    async def _update(self, id: str, values: dict, db: Optional[AsyncSession] = None, *,
+                      claim_extend=False) -> Optional[ChatWidgetCrawlRunModel]:
         async with get_async_db_context(db) as db:
-            await db.execute(update(ChatWidgetCrawlRun).where(ChatWidgetCrawlRun.id == id).values(**values))
+            query = update(ChatWidgetCrawlRun).where(ChatWidgetCrawlRun.id == id)
+            if claim_extend:
+                query = query.where(ChatWidgetCrawlRun.status == 'completed', or_(
+                    ChatWidgetCrawlRun.extend_status.is_(None), ChatWidgetCrawlRun.extend_status.not_in(ACTIVE_STATUSES),
+                ))
+            if attempt := crawl_attempt.get():
+                query = query.where(ChatWidgetCrawlRun.attempt_id == attempt, text(ACTIVE_CRAWL_SQL))
+            result = await db.execute(query.values(**values))
             await db.commit()
+            if result.rowcount != 1:
+                return None
             result = await db.execute(
                 select(ChatWidgetCrawlRun)
                 .where(ChatWidgetCrawlRun.id == id)
@@ -363,6 +402,7 @@ class ChatWidgetCrawlRunTable:
                 progress={},
                 cancel_requested=False,
                 heartbeat_at=now,
+                attempt_id=uuid.uuid4().hex,
                 created_at=now,
             )
             db.add(run)
@@ -460,7 +500,7 @@ class ChatWidgetCrawlRunTable:
     async def update_progress(self, id: str, progress: dict) -> bool:
         """Save progress. Returns True when the admin requested cancel."""
         run = await self._update(id, {'progress': progress, 'heartbeat_at': int(time.time())})
-        return bool(run and run.cancel_requested)
+        return run is None or run.cancel_requested
 
     async def finish_run(self, id: str, status: str, progress: dict, error: Optional[str] = None) -> None:
         await self._update(
@@ -483,6 +523,7 @@ class ChatWidgetCrawlRunTable:
             id,
             {
                 'extend_status': 'running',
+                'attempt_id': uuid.uuid4().hex,
                 'extend_progress': {},
                 'extend_error': None,
                 'extend_started_at': now,
@@ -491,12 +532,13 @@ class ChatWidgetCrawlRunTable:
                 'heartbeat_at': now,
             },
             db=db,
+            claim_extend=True,
         )
 
     async def update_extend_progress(self, id: str, progress: dict) -> bool:
         """Save extend progress. Returns True when the admin requested cancel."""
         run = await self._update(id, {'extend_progress': progress, 'heartbeat_at': int(time.time())})
-        return bool(run and run.cancel_requested)
+        return run is None or run.cancel_requested
 
     async def finish_extend(self, id: str, status: str, progress: dict, error: Optional[str] = None) -> None:
         await self._update(
@@ -625,8 +667,15 @@ class ChatWidgetCrawlItemTable:
         item_ids: Optional[list[str]] = None,
         kind: Optional[str] = None,
         db: Optional[AsyncSession] = None,
-    ) -> int:
+    ) -> int | None:
         async with get_async_db_context(db) as db:
+            claim = await db.execute(update(ChatWidgetCrawlRun).where(
+                ChatWidgetCrawlRun.id == run_id, ChatWidgetCrawlRun.status == 'completed',
+                or_(ChatWidgetCrawlRun.extend_status.is_(None), ChatWidgetCrawlRun.extend_status.not_in(ACTIVE_STATUSES)),
+            ).values(id=ChatWidgetCrawlRun.id))
+            if claim.rowcount != 1:
+                await db.rollback()
+                return None
             query = update(ChatWidgetCrawlItem).where(ChatWidgetCrawlItem.run_id == run_id, _selectable_clause())
             if item_ids is not None:
                 query = query.where(ChatWidgetCrawlItem.id.in_(item_ids))

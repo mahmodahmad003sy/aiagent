@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 MODEL = 'fixture-model'
 BRIDGE = 'fixture_bridge'
 SOURCE_URL = 'https://docs.example.invalid/fixture-guide'
+STAGE08_ONLY = '--stage08' in sys.argv
 
 
 class ChatBaseline(unittest.TestCase):
@@ -40,10 +41,11 @@ class ChatBaseline(unittest.TestCase):
                        USE_SLIM_DOCKER='true', ENABLE_DB_MIGRATIONS='false',
                        OPENBLAS_NUM_THREADS='1', OMP_NUM_THREADS='1', MKL_NUM_THREADS='1',
                        OLLAMA_BASE_URL='http://fixture.invalid', ANONYMIZED_TELEMETRY='false', DO_NOT_TRACK='1')
-            subprocess.run([sys.executable, '-u', __file__, '--fixture'], env=env, cwd=scratch, check=True, timeout=540)
+            fixture = '--stage08-fixture' if STAGE08_ONLY else '--fixture'
+            subprocess.run([sys.executable, '-u', __file__, fixture], env=env, cwd=scratch, check=True, timeout=540)
 
 
-async def run_fixture():
+async def run_fixture(stage08_only=False):
     def deny_network(event, args):
         if event in {'socket.connect', 'socket.getaddrinfo'}:
             raise AssertionError('Network access outside the stage fixture')
@@ -60,6 +62,7 @@ async def run_fixture():
     from open_webui.routers import chats, ollama, openai, retrieval, widget_crawl, widgets
     from open_webui.socket import main as sockets
     from open_webui.utils import chat, middleware
+    from open_webui.utils import widget_evidence
     from open_webui.utils.auth import get_password_hash
     from open_webui.utils.mcp import widget_apps
     from open_webui.utils.widget_security import budgets, classification
@@ -124,6 +127,13 @@ async def run_fixture():
                         'client': ('127.0.0.1', 1234), 'path': path,
                         'query_string': b'', 'headers': [], 'app': main.app})
 
+    if stage08_only:
+        from external_content_fixture import check_stage08
+
+        await check_stage08(check, main.app, first, request, widget)
+        await async_engine.dispose()
+        return
+
     async def post(w, text, visitor, session=None, stream=False, capability=None, request_id=None):
         form = widgets.PublicWidgetChatForm(message=text, visitor_id=visitor, session_id=session,
                                             widget_id=w.id, stream=stream, session_capability=capability,
@@ -139,7 +149,12 @@ async def run_fixture():
         searches.append((kwargs['user'].id, kwargs['items']))
         check.assertEqual(kwargs['items'][0]['id'], 'fixture-collection')
         return [{'source': {'name': 'Fixture guide', 'url': cited_url},
-                 'document': ['fixture-page-marker'], 'metadata': [{}]}]
+                 'document': ['fixture-page-marker'], 'metadata': [
+                     {'file_id': 'fixture-file', 'widget_review_id': 'fixture-review', 'source_name': 'Fixture guide'},
+                 ]}]
+
+    async def approved_evidence(context):
+        return {'fixture-file': ('fixture-review', (cited_url,))} if context.knowledge_id == 'fixture-collection' else {}
 
     async def discover(request, ids, user, *args, **kwargs):
         discoveries.append((user.id, ids))
@@ -215,6 +230,7 @@ async def run_fixture():
         replace(sockets.sio, 'emit', socket)
         replace(chat, 'generate_openai_chat_completion', provider)
         replace(middleware, 'get_sources_from_items', lookup)
+        replace(widget_evidence, 'active_evidence', approved_evidence)
         replace(middleware, 'generate_queries', AsyncMock(return_value={'choices': [
             {'message': {'content': '{"queries":["fixture question"]}'}}]}))
         replace(middleware, 'get_tools', discover)
@@ -255,7 +271,9 @@ async def run_fixture():
         check.assertEqual(searches[0][0], first.id)
         check.assertEqual((discoveries, tool_calls), ([], []))
         large_source = AsyncMock(return_value=[{'source': {'name': 'Fixture guide', 'url': SOURCE_URL},
-                                                'document': ['x' * 8_100], 'metadata': [{}]}])
+                                                'document': ['x' * 8_100], 'metadata': [
+                                                    {'file_id': 'fixture-file', 'widget_review_id': 'fixture-review'},
+                                                ]}])
         calls_before = len(model_calls)
         with patch.object(middleware, 'get_sources_from_items', large_source):
             oversized = await post(knowledge, 'small question', 'visitor-oversized')
@@ -310,12 +328,14 @@ async def run_fixture():
         check.assertEqual([m.content for m in replay.messages], ['pause-fixture', 'Fixture answer plain'])
 
         check.assertEqual((plain.security_policy, plain.security_policy_revision), (None, 0))
-        restriction = ChatWidgetUpdateForm(security_policy={'max_message_chars': 8, 'allowed_operations': ['accept_message', 'send_model']})
+        restriction = ChatWidgetUpdateForm(expected_policy_revision=0, security_policy={
+            'max_message_chars': 8, 'allowed_operations': ['accept_message', 'send_model'],
+        })
         check.assertIsNone(await widgets.ChatWidgets.update_widget_by_id_and_user_id(plain.id, second.id, restriction))
         updated = await widgets.ChatWidgets.update_widget_by_id_and_user_id(plain.id, first.id, restriction)
         check.assertEqual((updated.security_policy.max_message_chars, updated.security_policy_revision), (8, 1))
         restored = await widgets.ChatWidgets.update_widget_by_id_and_user_id(
-            plain.id, first.id, ChatWidgetUpdateForm(security_policy=None),
+            plain.id, first.id, ChatWidgetUpdateForm(security_policy=None, expected_policy_revision=1),
         )
         check.assertEqual((restored.security_policy, restored.security_policy_revision), (None, 2))
 
@@ -607,14 +627,22 @@ async def run_fixture():
         finally:
             budgets.active_scope.reset(token)
             await budgets.ledger.release(scope)
+    from external_content_fixture import check_stage08
+
+    evidence_widget = await check_stage08(check, main.app, first, request, widget)
+    from owner_controls_fixture import check_stage09
+
+    await check_stage09(check, first, second, request, widget, evidence_widget)
     await async_engine.dispose()
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--fixture']:
+    if sys.argv[1:] in (['--fixture'], ['--stage08-fixture']):
         faulthandler.dump_traceback_later(450)
         with patch('dotenv.find_dotenv', return_value=''), patch('dotenv.load_dotenv', return_value=False):
-            asyncio.run(run_fixture())
+            asyncio.run(run_fixture(stage08_only=sys.argv[1] == '--stage08-fixture'))
         faulthandler.cancel_dump_traceback_later()
     else:
+        if STAGE08_ONLY:
+            sys.argv.remove('--stage08')
         unittest.main()

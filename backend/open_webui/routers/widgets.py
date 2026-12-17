@@ -26,6 +26,7 @@ from open_webui.models.chat_widgets import (
     ChatWidgetSessions,
     ChatWidgets,
     ChatWidgetUpdateForm,
+    WidgetPolicyConflict,
     MCP_TOOL_ID_PREFIX,
 )
 from open_webui.models.chat_widget_crawl import (
@@ -714,15 +715,34 @@ def _message_content_as_text(content) -> str:
 
 
 async def _approved_session_history(widget, session, db=None):
-    from open_webui.utils.widget_security.delivery import restored_text
+    from open_webui.utils.widget_security.context import build_context
+    from open_webui.utils.widget_security.delivery import BLOCKED_REPLY, restored_text
 
     messages = await ChatWidgetMessages.get_messages_by_session_id_and_widget_id(session.id, widget.id, db=db)
+    active_ids, active_urls = set(), set()
+    if any(message.approved_source_urls or message.approved_evidence_ids for message in messages) and widget.knowledge_id:
+        from open_webui.utils.widget_evidence import active_evidence
+
+        context = build_context(widget, Actor.VISITOR, session=session)
+        try:
+            for review_id, urls in (await active_evidence(context)).values():
+                active_ids.add(review_id)
+                active_urls.update(urls)
+        except HTTPException:
+            pass
     history = []
     for message in messages:
         if message.role not in {'user', 'assistant'}:
             continue
         text = restored_text(message.content, message.role, message.approved_source_urls or (),
                              private_tools=widget.mcp_enabled or widget.mcp_apps_enabled)
+        evidence_ids = set(message.approved_evidence_ids or ())
+        if ((message.approved_source_urls and not evidence_ids)
+                or set(message.approved_source_urls or ()) - active_urls or evidence_ids - active_ids):
+            history.append(message.model_copy(update={
+                'content': BLOCKED_REPLY, 'content_policy_revision': None, 'approved_source_urls': [],
+            }))
+            continue
         error = message.error
         if error and not (isinstance(error, dict) and error.get('content') in {WIDGET_ERROR_MESSAGE, budgets.LIMIT_MESSAGE}):
             text = WIDGET_ERROR_MESSAGE
@@ -840,6 +860,7 @@ async def _save_assistant_message(
     error: Optional[dict | str] = None,
     db: AsyncSession | None = None,
     approved_source_urls: list[str] | None = None,
+    approved_evidence_ids: list[str] | None = None,
     content_policy_revision: str | None = None,
 ) -> ChatWidgetMessageModel:
     return await ChatWidgetMessages.insert_new_message(
@@ -853,6 +874,7 @@ async def _save_assistant_message(
             done=True,
             usage=usage,
             approved_source_urls=approved_source_urls,
+            approved_evidence_ids=approved_evidence_ids,
             error=error,
         ),
         db=db,
@@ -867,6 +889,9 @@ async def create_widget(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    from open_webui.utils.widget_security.owner_controls import validate_owner_policy
+
+    validate_owner_policy(form_data.security_policy)
     await _ensure_model_access(request, form_data.model_id, user, db)
     if form_data.mcp_apps_enabled and not form_data.mcp_app_tool_ids:
         raise HTTPException(400, 'Select at least one MCP App Bridge')
@@ -944,7 +969,8 @@ async def create_public_widget_chat_message(
     assistant_message_id = str(uuid4())
     # Create the session ID up front so the first turn and every resume use the same bucket.
     session_id = session.id if session else str(uuid4())
-    scope = budgets.scope_for(widget.user_id, widget.id, visitor, network, session_id, assistant_message_id)
+    scope = budgets.scope_for(widget.user_id, widget.id, visitor, network, session_id, assistant_message_id,
+                             max_turns_per_minute=context.policy.max_turns_per_minute)
     await budgets.ledger.admit(scope)
     scope_token = budgets.active_scope.set(scope)
     request.state.widget_budget_task = None
@@ -970,6 +996,7 @@ async def create_public_widget_chat_message(
                 {'widget_notice': visitor_notice(
                     assessment.finding, approved_message, scoped=assessment.scoped,
                     jurisdiction=assessment.scoped and context.policy.allowed_jurisdictions is not None,
+                    notices=context.policy.scope_notices,
                 ), 'widget_decision': decision.outcome.value},
                 headers={key: value for key, value in http_response.headers.items()
                          if key.startswith('access-control-') or key == 'vary'},
@@ -1125,6 +1152,16 @@ async def _run_public_widget_chat(
             try:
                 if not turn.revoked and await current_widget_session(context):
                     await turn.prepare(context, previous_scope=approved_scope)
+                    if turn.evidence_ids:
+                        from open_webui.utils.widget_evidence import active_evidence
+
+                        try:
+                            active_ids = {review for review, _ in (await active_evidence(context)).values()}
+                        except HTTPException:
+                            active_ids = set()
+                        if turn.evidence_ids - active_ids:
+                            turn.fail()
+                            turn.content = WIDGET_ERROR_MESSAGE
                 if not turn.revoked and await current_widget_session(context):
                     record_effect(context, Operation.SEND_MODEL, started,
                                   reason=Reason.EFFECT_FAILED if turn.error else Reason.ALLOWED, usage=turn.usage)
@@ -1132,6 +1169,7 @@ async def _run_public_widget_chat(
                         session_id, widget_id, model_id, turn.content, parent_message_id=message.id,
                         usage=turn.usage, error={'content': turn.error} if turn.error else None, db=None,
                         approved_source_urls=turn.approved_source_urls,
+                        approved_evidence_ids=sorted(turn.evidence_ids) if not turn.error else None,
                         content_policy_revision=policy_revision,
                     )
                     owner_reply = {'done': True, 'content': turn.content,
@@ -1512,17 +1550,21 @@ async def update_widget_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    from open_webui.utils.widget_security.owner_controls import validate_owner_policy
+
     if form_data.model_id is not None:
         await _ensure_model_access(request, form_data.model_id, user, db)
 
     existing = await ChatWidgets.get_widget_for_user(widget_id, user, db=db)
     if not existing:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
+    validate_owner_policy(form_data.security_policy)
     apps_enabled = form_data.mcp_apps_enabled if form_data.mcp_apps_enabled is not None else existing.mcp_apps_enabled
     app_ids = form_data.mcp_app_tool_ids if form_data.mcp_app_tool_ids is not None else existing.mcp_app_tool_ids
     if apps_enabled and not app_ids:
         raise HTTPException(400, 'Select at least one MCP App Bridge')
-    if form_data.enabled is not False and (apps_enabled or form_data.mcp_app_tool_ids is not None):
+    if form_data.enabled is not False and (form_data.mcp_app_tool_ids is not None
+            or apps_enabled and (form_data.mcp_apps_enabled is True or form_data.enabled is True)):
         await _ensure_app_bridge_access(request, app_ids, user, db)
     effective_enabled = form_data.mcp_enabled if form_data.mcp_enabled is not None else existing.mcp_enabled
     effective_ids = form_data.mcp_tool_ids if form_data.mcp_tool_ids is not None else existing.mcp_tool_ids
@@ -1531,12 +1573,26 @@ async def update_widget_by_id(
     if form_data.mcp_tool_ids is not None:
         await _ensure_mcp_tool_access(request, form_data.mcp_tool_ids, user, db)
 
-    widget = await ChatWidgets.update_widget_by_id_and_user_id(widget_id, existing.user_id, form_data, db=db)
+    try:
+        widget = await ChatWidgets.update_widget_by_id_and_user_id(widget_id, existing.user_id, form_data,
+                                                                  db=db, actor_id=user.id)
+    except WidgetPolicyConflict:
+        raise HTTPException(409, 'Widget policy changed. Reload the editor and try again.') from None
     if not widget:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     if widget.session_epoch != existing.session_epoch:
         await revoke_widget_sessions(request, existing, user, 'widget_changed', before_epoch=widget.session_epoch)
     return widget
+
+
+@router.get('/{widget_id}/security')
+async def get_widget_security(widget_id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
+    from open_webui.utils.widget_security.owner_controls import security_summary
+
+    widget = await ChatWidgets.get_widget_for_user(widget_id, user, db=db)
+    if not widget:
+        raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    return await security_summary(widget)
 
 
 @router.delete('/{widget_id}', response_model=bool)

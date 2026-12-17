@@ -4,24 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import io
+import json
 import logging
 import os
+import sys
+import time
+import uuid
+from pathlib import Path
 from typing import Optional
+from urllib.parse import quote
 
-from fastapi import HTTPException, Request, UploadFile
+from fastapi import HTTPException, Request
 from open_webui.internal.db import get_async_db
 from open_webui.models.chat_widget_crawl import (
     ChatWidgetCrawlItemModel,
     ChatWidgetCrawlItems,
     ChatWidgetCrawlRunModel,
     ChatWidgetCrawlRuns,
-    ChatWidgetKnowledgeItemModel,
-    ChatWidgetKnowledgeItems,
 )
-from open_webui.models.chat_widgets import ChatWidgetModel, ChatWidgets
-from open_webui.models.files import Files
-from open_webui.models.knowledge import KnowledgeForm, Knowledges
+from open_webui.models.chat_widgets import ChatWidget, ChatWidgetModel, ChatWidgets
+from open_webui.models.files import FileForm, Files
+from open_webui.models.knowledge import Knowledge, Knowledges
 from open_webui.models.users import Users
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.utils.widget_crawl_fetch import CrawlFetcher
@@ -34,7 +37,7 @@ from open_webui.utils.widget_crawl_urls import (
     slugify,
     url_file_name,
 )
-from starlette.datastructures import Headers
+from sqlalchemy import update
 
 log = logging.getLogger(__name__)
 
@@ -42,11 +45,10 @@ NO_TEXT_MESSAGE = 'No extractable text found'
 
 
 class SyncItemSkipped(Exception):
-    def __init__(self, outcome: str, message: str, remove_existing: bool):
+    def __init__(self, outcome: str, message: str):
         super().__init__(message)
         self.outcome = outcome
         self.message = message
-        self.remove_existing = remove_existing
 
 
 async def remove_knowledge_file(knowledge_id: str, file_id: str) -> None:
@@ -66,29 +68,33 @@ async def remove_knowledge_file(knowledge_id: str, file_id: str) -> None:
 
 
 async def ensure_widget_knowledge(widget: ChatWidgetModel, owner) -> str:
-    if widget.knowledge_id:
-        knowledge = await Knowledges.get_knowledge_by_id(widget.knowledge_id)
-        if knowledge:
-            return knowledge.id
-
-    knowledge = await Knowledges.insert_new_knowledge(
-        owner.id,
-        KnowledgeForm(
+    async with get_async_db() as db:
+        await db.execute(update(ChatWidget).where(ChatWidget.id == widget.id, ChatWidget.user_id == owner.id)
+                         .values(id=ChatWidget.id))
+        current = await db.get(ChatWidget, widget.id)
+        if not current or current.user_id != owner.id:
+            raise HTTPException(403, 'Widget ownership changed')
+        if current.knowledge_id:
+            knowledge = await db.get(Knowledge, current.knowledge_id)
+            if knowledge:
+                if knowledge.user_id == owner.id and (knowledge.meta or {}).get('widget_id') == widget.id:
+                    return knowledge.id
+                raise HTTPException(403, 'Widget collection access changed')
+        now = int(time.time())
+        knowledge = Knowledge(
+            id=uuid.uuid4().hex, user_id=owner.id, created_at=now, updated_at=now,
             name=f'Widget: {widget.name} (website)'[:100],
             description=(
                 f'Managed automatically by chat widget "{widget.name}" ({widget.id}). '
                 'Crawl sources are synchronized by Extend Knowledge. Local uploads are preserved.'
             ),
-            access_grants=[],
-        ),
-    )
-    if not knowledge:
-        raise RuntimeError('Could not create the widget knowledge base')
-
-    await Knowledges.update_knowledge_meta_by_id(knowledge.id, {'managed_by': 'chat_widget', 'widget_id': widget.id})
-    await ChatWidgets.set_knowledge_id(widget.id, knowledge.id)
-    await ChatWidgetKnowledgeItems.delete_items_by_widget_id(widget.id)
-    return knowledge.id
+            meta={'managed_by': 'chat_widget', 'widget_id': widget.id},
+        )
+        db.add(knowledge)
+        current.knowledge_id = knowledge.id
+        knowledge_id = knowledge.id
+        await db.commit()
+        return knowledge_id
 
 
 async def delete_widget_knowledge(widget_id: str, knowledge_id: str) -> None:
@@ -122,60 +128,114 @@ async def add_document_to_knowledge(
     filename: str,
     content_type: str,
     data: bytes,
+    *,
+    stored_text: str | None = None,
 ) -> tuple[Optional[str], str, Optional[str]]:
-    """Upload, extract, embed and link one document. Returns (file_id, outcome, error)."""
-    from open_webui.routers.files import upload_file_handler
-
+    """Extract once and stage a version. Publication is a separate transaction."""
+    from fastapi.concurrency import run_in_threadpool
+    from open_webui.models.config import Config
+    from open_webui.routers.retrieval import Document, RETRIEVAL_CONFIG_KEYS, save_docs_to_vector_db
+    from open_webui.utils.misc import sanitize_text_for_db
+    from open_webui.utils.widget_evidence import check_index_access, item_key, record_review, update_review
     from open_webui.utils.widget_security.budgets import job_work_used
+    from open_webui.utils.widget_security.classification import EVIDENCE_UNAVAILABLE, EVIDENCE_WITHHELD, evidence_decision
+    from open_webui.utils.widget_security.connections import effect_context
+    from open_webui.utils.widget_security.delivery import safe_http_url
+    from open_webui.utils.widget_security.pipeline import Destination, Reason
+    from open_webui.utils.widget_security.policy import Operation, Outcome
 
+    context = effect_context.get()
+    if not context or context.widget_id != widget_id or context.owner_id != owner.id:
+        raise HTTPException(403, 'Widget indexing was denied')
+    await check_index_access(context, knowledge_id)
+    key = item_key(item.kind, item.url or filename)
+    digest = document_hash(data, item, filename, content_type)
+    details = document_metadata(item, filename)
+    file_type = Path(filename).suffix.lower().lstrip('.')
     job_work_used('parser', len(data))
-    upload = UploadFile(
-        file=io.BytesIO(data),
-        filename=filename,
-        headers=Headers({'content-type': content_type}),
-    )
     try:
-        uploaded = await upload_file_handler(
-            request,
-            file=upload,
-            metadata={
-                'knowledge_id': knowledge_id,
-                'source_url': item.url,
-                'widget_id': widget_id,
-                'widget_crawl_kind': item.kind,
-                'source_page': item.found_on,
-                'source_page_title': item.found_on_title,
-                'source_name': item.name or item.title,
-                'link_text': item.link_text,
-                'file_type': item.file_type,
-                'file_size': item.size,
-                'source_context': item.context,
-                'crawl_depth': item.depth,
-                'crawl_status': item.status,
-                'http_status': item.http_status,
-            },
-            process=True,
-            process_in_background=False,
-            user=owner,
-        )
-    except HTTPException as e:
-        return None, 'failed', str(e.detail)
-
-    file_id = uploaded.get('id') if isinstance(uploaded, dict) else getattr(uploaded, 'id', None)
-    if not file_id:
-        return None, 'failed', 'Upload failed'
-
-    file = await Files.get_file_by_id(file_id)
-    file_data = (file.data or {}) if file else {}
-    if not (file_data.get('content') or '').strip():
-        await remove_knowledge_file(knowledge_id, file_id)
+        content = sanitize_text_for_db(await extract_widget_document(data, file_type) if stored_text is None else stored_text)
+    except (ValueError, TimeoutError):
+        await record_review(context, knowledge_id, key, item.kind, digest, 'held', 'extraction_rejected')
+        return None, 'quarantined', 'Widget document could not be safely extracted'
+    if not content:
+        await record_review(context, knowledge_id, key, item.kind, digest, 'held', 'no_text')
         return None, 'no_text', NO_TEXT_MESSAGE
 
-    if file_data.get('status') == 'failed' or not await Knowledges.has_file(knowledge_id, file_id):
-        await remove_knowledge_file(knowledge_id, file_id)
-        return None, 'failed', str(file_data.get('error') or 'Processing failed')[:1000]
+    decision = await evidence_decision(context, Operation.STORE, Destination.KNOWLEDGE, key, content,
+                                       json.dumps(details, ensure_ascii=False))
+    if decision.outcome is not Outcome.ALLOW:
+        unavailable = decision.reason is Reason.CONTENT_CHECK_UNAVAILABLE
+        await record_review(context, knowledge_id, key, item.kind, digest, 'held', decision.reason.value)
+        return None, 'failed' if unavailable else 'quarantined', EVIDENCE_UNAVAILABLE if unavailable else EVIDENCE_WITHHELD
 
+    await check_index_access(context, knowledge_id)
+    file_id = uuid.uuid4().hex
+    urls = [quote(url, safe=":/?#[]@!$&'()*+,;=%~_-.") for url in (details.get('source_url'), details.get('source_page'))
+            if safe_http_url(url)]
+    review_id = await record_review(context, knowledge_id, key, item.kind, digest, 'pending', 'awaiting_index',
+                                    file_id=file_id, urls=urls)
+    try:
+        metadata = {key: value for key, value in details.items() if value is not None}
+        metadata.update(file_id=file_id, hash=digest, widget_review_id=review_id)
+        config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
+        if config['rag.bypass_embedding_and_retrieval']:
+            raise HTTPException(503, EVIDENCE_UNAVAILABLE)
+        await run_in_threadpool(save_docs_to_vector_db, request, [Document(page_content=content, metadata=metadata)],
+                                knowledge_id, config, add=True, user=owner)
+        file = await Files.insert_new_file(owner.id, FileForm(
+            id=file_id, filename=filename, path='', hash=digest, data={'content': content, 'status': 'completed'},
+            meta={'name': filename, 'content_type': content_type,
+                  'data': {**details, 'widget_id': widget_id, 'widget_crawl_kind': item.kind}},
+        ))
+        if file is None:
+            raise RuntimeError('Widget staging write failed')
+        await update_review(review_id, 'staged', 'checks_passed')
+    except BaseException as error:
+        quarantined = isinstance(error, HTTPException) and error.status_code == 422
+        await update_review(review_id, 'held', 'content_quarantined' if quarantined else 'index_unavailable')
+        await remove_knowledge_file(knowledge_id, file_id)
+        if not isinstance(error, Exception):
+            raise
+        if quarantined:
+            return None, 'quarantined', EVIDENCE_WITHHELD
+        return None, 'failed', EVIDENCE_UNAVAILABLE
     return file_id, 'embedded', None
+
+
+def document_metadata(item, filename):
+    return {
+        'name': filename, 'source_url': item.url,
+        'source_page': getattr(item, 'found_on', None),
+        'source_page_title': getattr(item, 'found_on_title', None),
+        'source_name': getattr(item, 'name', None) or getattr(item, 'title', None) or filename,
+        'link_text': getattr(item, 'link_text', None),
+        'source_context': getattr(item, 'context', None),
+    }
+
+
+def document_hash(data, item, filename, content_type):
+    metadata = json.dumps(document_metadata(item, filename), sort_keys=True, ensure_ascii=False).encode()
+    return hashlib.sha256(content_type.encode() + b'\0' + metadata + b'\0' + data).hexdigest()
+
+
+async def extract_widget_document(data, kind):
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, '-I', str(Path(__file__).with_name('widget_evidence_parser.py')), kind,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(data), timeout=15)
+    finally:
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+    if process.returncode:
+        raise ValueError('Widget extraction failed')
+    return output.decode('utf-8')
 
 
 class KnowledgeSync:
@@ -203,6 +263,7 @@ class KnowledgeSync:
             'removed': 0,
             'no_text': 0,
             'failed': 0,
+            'quarantined': 0,
             'skipped_limit': 0,
         }
 
@@ -216,12 +277,17 @@ class KnowledgeSync:
         self.check_cancel()
 
     async def run_sync(self) -> None:
+        from open_webui.utils.widget_evidence import discard_staged, publish_reviews
+        from open_webui.utils.widget_security.connections import effect_context
+
+        context = effect_context.get()
         knowledge_id = await ensure_widget_knowledge(self.widget, self.owner)
-        await ChatWidgetCrawlItems.clear_extract_status(self.run.id)
 
         desired: dict[tuple[str, str], ChatWidgetCrawlItemModel] = {}
         metadata_keys = set()
         for item in await ChatWidgetCrawlItems.get_items_by_run_id(self.run.id):
+            if item.status == 'held':
+                continue
             if (
                 (item.kind == 'page' and item.status == 'ok' and item.selected)
                 or (item.kind == 'file' and item.status == 'supported' and item.selected)
@@ -233,83 +299,80 @@ class KnowledgeSync:
                 desired[key] = item.model_copy(update={'kind': 'resource'})
                 metadata_keys.add(key)
 
-        existing: dict[tuple[str, str], ChatWidgetKnowledgeItemModel] = {
-            (knowledge_item.kind, knowledge_item.url): knowledge_item
-            for knowledge_item in await ChatWidgetKnowledgeItems.get_items_by_widget_id(self.widget.id)
-        }
-
         self.progress['total'] = len(desired)
         await self.save_progress()
-
-        for key, knowledge_item in existing.items():
-            if key in desired or knowledge_item.kind == 'upload':
-                continue
-            self.check_cancel()
-            await remove_knowledge_file(knowledge_id, knowledge_item.file_id)
-            await ChatWidgetKnowledgeItems.delete_item(knowledge_item.id)
-            self.progress['removed'] += 1
-        await self.save_progress()
-
         file_outcomes = {}
-        async with CrawlFetcher(self.run.settings.request_timeout) as fetcher:
-            for key, item in desired.items():
-                self.check_cancel()
-                if key in metadata_keys:
-                    indexed = file_outcomes.get(item.url) in {'embedded', 'unchanged'}
-                    state = 'indexed separately' if indexed else ('excluded by owner' if not item.selected else 'not indexed in this update')
-                    item = item.model_copy(update={'content_text':
-                        f'Content indexing: {state}. Crawl status: {item.status}. '
-                        'This entry contains metadata only. Do not infer file contents from its name. '
-                        'If full content is unavailable, say it was not indexed and provide the download and source-page links.'})
-                outcome, error = await self.sync_item(fetcher, knowledge_id, item, existing.get(key))
-                if key[0] == 'file':
-                    file_outcomes[item.url] = outcome
-                if key not in metadata_keys or not item.selected:
-                    display_outcome = 'metadata_only' if key in metadata_keys and outcome in {'embedded', 'unchanged'} else outcome
-                    await ChatWidgetCrawlItems.set_extract_status(item.id, display_outcome, error)
-                self.progress[outcome] += 1
-                self.progress['done'] += 1
-                await self.save_progress()
+        selected_files = set()
+        staged_files = set()
+        statuses = {}
+        try:
+            async with CrawlFetcher(self.run.settings.request_timeout) as fetcher:
+                # Check all full documents before indexing their optional metadata records.
+                for key, item in sorted(desired.items(), key=lambda entry: entry[0] in metadata_keys):
+                    self.check_cancel()
+                    if key in metadata_keys:
+                        full_outcome = file_outcomes.get(item.url)
+                        if full_outcome in {'quarantined', 'failed', 'skipped_limit'}:
+                            self.progress['skipped_limit'] += 1
+                            self.progress['done'] += 1
+                            continue
+                        indexed = full_outcome in {'embedded', 'unchanged'}
+                        state = ('indexed separately' if indexed else
+                                 'excluded by owner' if not item.selected else 'full content was not indexed')
+                        item = item.model_copy(update={'content_text': f'Metadata only. {state}.'})
+                    file_id, outcome, error = await self.sync_item(fetcher, knowledge_id, item)
+                    if file_id:
+                        selected_files.add(file_id)
+                        if outcome == 'embedded':
+                            staged_files.add(file_id)
+                    if key[0] == 'file':
+                        file_outcomes[item.url] = outcome
+                    if key not in metadata_keys or not item.selected:
+                        shown = 'metadata_only' if key in metadata_keys and file_id else outcome
+                        statuses[item.id] = (shown, error)
+                    self.progress[outcome] += 1
+                    self.progress['done'] += 1
+                    await self.save_progress()
+            self.check_cancel()
+            if self.progress['failed']:
+                raise HTTPException(503, 'Widget evidence processing failed before publication')
+            retired = await publish_reviews(context, knowledge_id, selected_files, progress=self.progress,
+                                            item_statuses=statuses)
+        except BaseException:
+            for file_id in staged_files:
+                await discard_staged(context, file_id)
+                await remove_knowledge_file(knowledge_id, file_id)
+            raise
+        for file_id in retired:
+            await remove_knowledge_file(knowledge_id, file_id)
 
     async def sync_item(
         self,
         fetcher: CrawlFetcher,
         knowledge_id: str,
         item: ChatWidgetCrawlItemModel,
-        existing: Optional[ChatWidgetKnowledgeItemModel],
-    ) -> tuple[str, Optional[str]]:
+    ) -> tuple[str | None, str, str | None]:
+        from open_webui.utils.widget_evidence import current_review, item_key, revoke_source
+        from open_webui.utils.widget_security.connections import effect_context
+
+        context = effect_context.get()
+        key = item_key(item.kind, item.url)
         try:
             filename, content_type, data = await self.build_document(fetcher, item)
         except SyncItemSkipped as skipped:
-            if existing and skipped.remove_existing:
-                await remove_knowledge_file(knowledge_id, existing.file_id)
-                await ChatWidgetKnowledgeItems.delete_item(existing.id)
-            return skipped.outcome, skipped.message
+            return None, skipped.outcome, skipped.message
 
-        content_hash = hashlib.sha256(data).hexdigest()
-        if existing and existing.content_hash == content_hash:
-            existing_file = await Files.get_file_by_id(existing.file_id)
-            if (
-                existing_file
-                and existing_file.filename == filename
-                and await Knowledges.has_file(knowledge_id, existing.file_id)
-            ):
-                return 'unchanged', None
+        existing = await current_review(context, knowledge_id, key, document_hash(data, item, filename, content_type))
+        if existing:
+            return existing, 'unchanged', None
 
         file_id, outcome, error = await add_document_to_knowledge(
             self.request, self.owner, knowledge_id, self.widget.id, item, filename, content_type, data
         )
-
-        if outcome == 'no_text' and existing:
-            await remove_knowledge_file(knowledge_id, existing.file_id)
-            await ChatWidgetKnowledgeItems.delete_item(existing.id)
-        if outcome != 'embedded':
-            return outcome, error
-
-        if existing:
-            await remove_knowledge_file(knowledge_id, existing.file_id)
-        await ChatWidgetKnowledgeItems.upsert_item(self.widget.id, item.kind, item.url, file_id, content_hash)
-        return 'embedded', None
+        if outcome == 'quarantined':
+            for retired in await revoke_source(context, knowledge_id, keys=(key, item_key('resource', item.url))):
+                await remove_knowledge_file(knowledge_id, retired)
+        return file_id, outcome, error
 
     async def build_document(self, fetcher: CrawlFetcher, item: ChatWidgetCrawlItemModel) -> tuple[str, str, bytes]:
         if item.kind == 'page':
@@ -317,7 +380,7 @@ class KnowledgeSync:
             if len(text) < MIN_PAGE_TEXT_CHARS:
                 render_error = (self.run.progress or {}).get('render_error')
                 message = f'{NO_TEXT_MESSAGE}. {render_error}' if render_error else NO_TEXT_MESSAGE
-                raise SyncItemSkipped('no_text', message[:1000], True)
+                raise SyncItemSkipped('no_text', message[:1000])
             title = item.title or item.url
             document = f'Title: {title}\nURL: {item.url}\n\n{text}'
             return page_document_filename(title, item.url), 'text/plain', document.encode('utf-8')
@@ -339,17 +402,17 @@ class KnowledgeSync:
             return f'resource-{slugify(name)}.txt', 'text/plain', document.encode('utf-8')
 
         if self.bytes_downloaded >= self.max_total_bytes:
-            raise SyncItemSkipped('skipped_limit', 'Maximum total download size reached', False)
+            raise SyncItemSkipped('skipped_limit', 'Maximum total download size reached')
 
-        result = await fetcher.fetch(item.url, max_bytes=self.max_file_bytes)
+        result = await fetcher.fetch(item.url, max_bytes=min(self.max_file_bytes, self.max_total_bytes - self.bytes_downloaded))
         self.bytes_downloaded += len(result.body)
         if result.status == 'too_large':
-            raise SyncItemSkipped('failed', 'File is larger than the maximum file size', False)
+            raise SyncItemSkipped('failed', 'File is larger than the maximum file size')
         if result.status != 'ok':
             detail = f'Download failed: {result.status}'
             if result.http_status:
                 detail = f'{detail} (HTTP {result.http_status})'
-            raise SyncItemSkipped('failed', detail, False)
+            raise SyncItemSkipped('failed', detail)
 
         file_type = item.file_type or 'txt'
         base_content_type = result.content_type.split(';')[0].strip().lower()
@@ -373,9 +436,13 @@ async def run_extend(request: Request, run_id: str, cancel_event: asyncio.Event)
 
         sync = KnowledgeSync(request, run, widget, owner, cancel_event)
         await sync.run_sync()
-        await ChatWidgetCrawlRuns.finish_extend(run.id, 'completed', sync.progress)
     except CrawlCancelled:
         await ChatWidgetCrawlRuns.finish_extend(run.id, 'cancelled', sync.progress if sync else {})
+    except HTTPException as error:
+        await ChatWidgetCrawlRuns.finish_extend(
+            run.id, 'cancelled' if error.status_code == 409 else 'failed', sync.progress if sync else {},
+            error='Widget evidence publication was withheld',
+        )
     except Exception as e:
         log.exception('Widget extend knowledge %s failed', run.id)
         await ChatWidgetCrawlRuns.finish_extend(

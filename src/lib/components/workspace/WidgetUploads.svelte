@@ -4,6 +4,7 @@
 		listWidgetUploads,
 		uploadWidgetFile,
 		deleteWidgetUpload,
+		rescanWidgetUpload,
 		type WidgetUpload
 	} from '$lib/apis/widgets/crawl';
 	export let widgetId: string;
@@ -59,6 +60,19 @@
 		} catch (e) {
 			error = String(e);
 		} finally {
+			busy = false;
+		}
+	}
+	async function rescan(file: WidgetUpload) {
+		busy = true;
+		error = '';
+		try {
+			await rescanWidgetUpload(localStorage.token, widgetId, file.id);
+			status = 'Rescan finished.';
+		} catch (e) {
+			error = String(e);
+		} finally {
+			await refresh();
 			busy = false;
 		}
 	}
@@ -120,6 +134,7 @@
 			{#each files as file (file.id)}
 				<li class="flex flex-wrap items-center justify-between gap-2 py-2 text-sm">
 					<span class="min-w-0 break-words">{file.name}</span>
+					<button class="text-xs underline" disabled={busy} on:click={() => rescan(file)}>Rescan</button>
 					{#if removeId === file.id}
 						<div class="flex items-center gap-2 text-xs">
 							<span>Remove from knowledge?</span><button

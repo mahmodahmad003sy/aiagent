@@ -191,8 +191,13 @@ async def evidence_decision(context, operation, destination, resource_id, text, 
     return decide(context, operation, resource_id, destination, Attributes(content_finding=finding), started=started)
 
 
-def visitor_notice(finding, text, *, scoped=False, jurisdiction=False):
+def visitor_notice(finding, text, *, scoped=False, jurisdiction=False, notices=None):
     arabic = bool(re.search(r'[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff]', text))
+    if scoped and notices and finding in (ContentFinding.CLARIFY, ContentFinding.DENY):
+        language = 'ar' if arabic else 'en'
+        kind = 'clarification' if finding is ContentFinding.CLARIFY else 'refusal'
+        if custom := getattr(notices, f'{kind}_{language}'):
+            return custom
     if finding is ContentFinding.UNAVAILABLE:
         return 'تعذر التحقق من الطلب الآن. يرجى المحاولة مرة أخرى.' if arabic else 'We could not check your request. Please try again.'
     if finding is ContentFinding.CLARIFY:

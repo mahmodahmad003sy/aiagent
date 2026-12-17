@@ -955,12 +955,23 @@ async def process_tool_result(
 
     if widget_context := completion_context(request):
         from open_webui.utils.widget_security.classification import evidence_decision
-        from open_webui.utils.widget_security.policy import Outcome
+        from open_webui.utils.widget_security.delivery import app_data_is_approved
+        from open_webui.utils.widget_security.pipeline import Attributes
+        from open_webui.utils.widget_security.http import decide
+        from open_webui.utils.widget_security.policy import ContentFinding, Outcome
 
         if tool_result:
-            decision = await evidence_decision(
-                widget_context, Operation.SEND_MODEL, Destination.PROVIDER, tool_function_name, tool_result,
-            )
+            try:
+                structured = JSONCodec.loads(tool_result) if len(tool_result) <= 64 * 1024 else tool_result
+            except (ValueError, RecursionError):
+                structured = tool_result
+            if app_data_is_approved(structured, model_bound=True):
+                decision = await evidence_decision(
+                    widget_context, Operation.SEND_MODEL, Destination.PROVIDER, tool_function_name, tool_result,
+                )
+            else:
+                decision = decide(widget_context, Operation.SEND_MODEL, tool_function_name, Destination.PROVIDER,
+                                  Attributes(content_finding=ContentFinding.QUARANTINE))
             if decision.outcome is not Outcome.ALLOW:
                 tool_result = 'The widget could not use this tool result.'
         # Model-bound widget results use checked text. Reviewed apps have their own delivery path.
@@ -1749,10 +1760,14 @@ async def chat_completion_files_handler(
     if files:
         context = completion_context(request)
         if context is not None:
+            from open_webui.utils.widget_evidence import active_evidence
+
             for item in files:
                 collection_id = item.get('id') if item.get('type') == 'collection' else None
                 authorize(context, Operation.READ_RESOURCE,
                           collection_id if collection_id == context.knowledge_id else '', Destination.KNOWLEDGE)
+            if not await active_evidence(context):
+                return body, {'sources': []}
         # Check if all files are in full context mode
         all_full_context = all(item.get('context') == 'full' for item in files)
 
@@ -1822,20 +1837,25 @@ async def chat_completion_files_handler(
                 k=rag_config.get('rag.top_k'),
                 reranking_function=(
                     (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
-                    if request.app.state.RERANKING_FUNCTION
+                    if context is None and request.app.state.RERANKING_FUNCTION
                     else None
                 ),
                 k_reranker=rag_config.get('rag.top_k_reranker'),
                 r=rag_config.get('rag.relevance_threshold'),
                 hybrid_bm25_weight=rag_config.get('rag.hybrid_bm25_weight'),
-                hybrid_search=rag_config.get('rag.enable_hybrid_search'),
-                full_context=all_full_context or rag_config.get('rag.full_context'),
+                hybrid_search=context is None and rag_config.get('rag.enable_hybrid_search'),
+                full_context=context is None and (all_full_context or rag_config.get('rag.full_context')),
                 user=user,
             )
         except Exception as e:
             log.exception(e)
 
-        log.debug('rag_contexts:sources: %s', sources)
+        if context is not None:
+            from open_webui.utils.widget_evidence import filter_widget_sources
+
+            sources = filter_widget_sources(sources, await active_evidence(context))
+        else:
+            log.debug('rag_contexts:sources: %s', sources)
 
         unique_ids = set()
         for source in sources or []:
@@ -3021,6 +3041,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             if turn := get_widget_turn(metadata.get('message_id')):
                 for source in file_sources:
                     turn.add_source(source)
+                    turn.evidence_ids.update(record['widget_review_id'] for record in source['metadata'])
         sources.extend(file_sources)
 
     # The tool loop restores these prompts before rebuilding file and tool source context.

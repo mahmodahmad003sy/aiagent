@@ -67,6 +67,8 @@ class Attributes:
     confirmed: bool = False
     content_approved: bool | None = None
     content_finding: ContentFinding | None = None
+    knowledge_item_key: str | None = None
+    action_key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +125,13 @@ def evaluate(context: WidgetContext | None, operation: Operation | str, resource
 
     allowed = context.policy.allowed_operations
     if operation in RESTRICTABLE_OPERATIONS and allowed is not None and operation not in allowed:
+        return decision(Outcome.DENY, Reason.POLICY_RESTRICTED)
+    if (operation is Operation.READ_RESOURCE and destination is Destination.KNOWLEDGE
+            and attributes.knowledge_item_key is not None and context.policy.allowed_knowledge_items is not None
+            and attributes.knowledge_item_key not in context.policy.allowed_knowledge_items):
+        return decision(Outcome.DENY, Reason.POLICY_RESTRICTED)
+    if (operation is Operation.EXECUTE and attributes.action_key is not None
+            and context.policy.allowed_actions is not None and attributes.action_key not in context.policy.allowed_actions):
         return decision(Outcome.DENY, Reason.POLICY_RESTRICTED)
     if attributes.content_approved is False:
         return decision(Outcome.DENY, Reason.CONTENT_NOT_APPROVED)

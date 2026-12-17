@@ -59,6 +59,10 @@ def registry():
     return _registry(os.getenv('WIDGET_ACTION_REGISTRY', '{}'))
 
 
+def action_selection_key(server_id, name):
+    return hashlib.sha256(_json([server_id, name]).encode()).hexdigest()
+
+
 def register_bridge(tool):
     entry = registry().get(tool.id)
     if entry and entry.bridge_sha256 and isinstance(tool.content, str):
@@ -249,7 +253,8 @@ async def authorize_action(context, server_id, server, name, channel, schema, ar
                     has_target_grant(context, server_id, server, name, arguments.get(action.target_field))))
     if allowed and not await current_access():
         allowed = False
-    attributes = Attributes(action_approved=allowed, classifier=classifier,
+    action_key = action_selection_key(server_id, name)
+    attributes = Attributes(action_approved=allowed, classifier=classifier, action_key=action_key,
                             confirmation_required=allowed and action.effect == 'write')
     decision = decide(context, Operation.EXECUTE, server_id, Destination.TOOL, attributes)
     if decision.outcome is Outcome.ALLOW:
@@ -284,4 +289,4 @@ async def authorize_action(context, server_id, server, name, channel, schema, ar
         confirmed = False
     authorize(context, Operation.EXECUTE, server_id, Destination.TOOL,
               Attributes(action_approved=still_allowed, confirmation_required=True, confirmed=confirmed,
-                         classifier=classifier))
+                         classifier=classifier, action_key=action_key))

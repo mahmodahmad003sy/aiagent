@@ -54,6 +54,9 @@ async def main():
                 elif '/public/config' in route.request.url:
                     await route.fulfill(json={'name':'Odoo', 'welcome_message':'Hello', 'theme':{}})
                 elif '/public/chat' in route.request.url:
+                    if route.request.post_data_json['message'] == 'unapproved fixture question':
+                        await route.fulfill(status=403, json={'detail': {'widget_notice': 'ما البلد الذي تقصده؟'}})
+                        return
                     events = [{'widget': {'session_id':'visitor-session', 'session_capability':'fixture-capability'}}, app_event,
                               {'widget_final': {'content':'Use the app to read the fixture.'}}]
                     await route.fulfill(content_type='text/event-stream', body=''.join('data: '+json.dumps(e)+'\n\n' for e in events)+'data: [DONE]\n\n')
@@ -85,8 +88,12 @@ async def main():
             assert await page.locator('.owui-private-app iframe').count() == 1
             await page.locator('.owui-new-chat').click()
             await page.wait_for_function('document.querySelectorAll(".owui-private-app iframe").length===0')
+            await page.locator('.owui-input').fill('unapproved fixture question')
+            await page.locator('.owui-send').click()
+            await page.get_by_text('ما البلد الذي تقصده؟', exact=True).wait_for()
+            assert 'unapproved fixture question' not in await page.locator('.owui-messages').inner_text()
             await browser.close()
-            print('PASS: emitted embed reaches widget, survives final answer, invokes scoped RPC and clears on new chat')
+            print('PASS: scoped app RPC and a localized widget policy notice')
     finally:
         assets.close()
         server.shutdown()

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from contextlib import nullcontext
+from contextvars import ContextVar
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -117,7 +118,7 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
             execute_decisions = [row for row in decisions if row['operation'] == 'execute']
             self.assertGreaterEqual(len(execute_decisions), 2)
             self.assertEqual({(row['decision'], row['policy_revision']) for row in execute_decisions},
-                             {('allow' if allowed else 'deny', '2.4')})
+                             {('allow' if allowed else 'deny', '3.4')})
             self.assertEqual(response.status_code, 200 if allowed else 403)
         model_tool.assert_awaited_once()
         self.tool.assert_awaited_once()
@@ -225,10 +226,11 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evaluate(context, Operation.EXECUTE, resource, Destination.TOOL).reason, Reason.OUT_OF_SCOPE)
 
     async def test_job_loads_current_policy_before_running(self):
-        job = SimpleNamespace(id='fixture-job', widget_id=self.widget.id)
+        job = SimpleNamespace(id='fixture-job', widget_id=self.widget.id, attempt_id='fixture-attempt')
         runner, finish = AsyncMock(), AsyncMock()
         run = definitions('routers/widget_crawl.py', {'_run_authorized_job', '_authorize_website'},
                           authorize=authorize, build_context=build_context, Actor=Actor, Operation=Operation,
+                          crawl_attempt=ContextVar('fixture_attempt', default=job.attempt_id),
                           Destination=Destination, Users=SimpleNamespace(get_user_by_id=AsyncMock(return_value=self.owner)),
                           ChatWidgets=SimpleNamespace(get_widget_by_id=AsyncMock(return_value=self.widget)),
                           ChatWidgetCrawlRuns=SimpleNamespace(get_run_by_id_and_widget_id=AsyncMock(return_value=job),

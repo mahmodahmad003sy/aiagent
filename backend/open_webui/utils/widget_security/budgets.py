@@ -73,15 +73,16 @@ class Scope:
     session: str
     turn: str
     job: bool = False
+    max_turns_per_minute: int | None = None
 
 
-def scope_for(owner, widget, visitor, network, session, turn, *, job=False):
+def scope_for(owner, widget, visitor, network, session, turn, *, job=False, max_turns_per_minute=None):
     owner_key = scoped_visitor_id(owner, 'budget-owner')
     return Scope(
         owner_key, scoped_visitor_id(widget, 'budget-widget'),
         scoped_visitor_id(visitor, owner_key + ':visitor'),
         scoped_visitor_id(network, owner_key + ':network'),
-        scoped_visitor_id(session, owner_key + ':session'), turn, job,
+        scoped_visitor_id(session, owner_key + ':session'), turn, job, max_turns_per_minute,
     )
 
 
@@ -137,10 +138,13 @@ class Ledger:
                 self.add(state, f'job-start:customer:{minute}', minute, 1, 12)
                 prefix, limit, expiry = 'job-active:', 2, now + JOB_SECONDS + 30
             else:
+                widget_limit = operator_limit('WIDGET_TURNS_PER_MINUTE', 60)
+                if scope.max_turns_per_minute is not None:
+                    widget_limit = min(widget_limit, scope.max_turns_per_minute)
                 for key, limit in (
                     (f'visitor:{scope.visitor}', 10), (f'session:{scope.session}', 10),
                     (f'network:{scope.network}', operator_limit('NETWORK_TURNS_PER_MINUTE', 40)),
-                    (f'widget:{scope.widget}', operator_limit('WIDGET_TURNS_PER_MINUTE', 60)),
+                    (f'widget:{scope.widget}', widget_limit),
                     ('customer', operator_limit('CUSTOMER_TURNS_PER_MINUTE', 120)),
                 ):
                     self.add(state, f'turns:{key}:{minute}', minute, 1, limit)

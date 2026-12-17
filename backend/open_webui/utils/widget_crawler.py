@@ -667,14 +667,41 @@ class WidgetCrawler:
             item['status'] = 'too_large'
 
     def build_items(self, previous_selection: dict[tuple[str, str], bool]) -> list[dict]:
+        from open_webui.utils.widget_security.delivery import text_is_approved
+        from urllib.parse import parse_qsl, urlsplit
+
         items = []
-        for item in self.items.values():
+        for original in self.items.values():
+            item = dict(original)
+            held = False
+            for key, limit in (('url', 2048), ('found_on', 2048), ('title', 512), ('name', 512),
+                               ('found_on_title', 512), ('link_text', 1000), ('context', 2000),
+                               ('content_text', 60 * 1024)):
+                value = item.get(key)
+                if not value:
+                    continue
+                private_url = key in {'url', 'found_on'} and any(
+                    field.lower() in {'token', 'access_token', 'api_key', 'password', 'signature'}
+                    for field, _ in parse_qsl(urlsplit(value).query)
+                )
+                if private_url or not text_is_approved(value) or len(value.encode('utf-8')) > limit:
+                    item[key] = '' if key == 'url' else None
+                    held = True
+            if held:
+                item.update(status='held', selected=False, content_text=None, extract_status='quarantined',
+                            extract_error='Discovery preview was withheld')
+                items.append(item)
+                continue
             item['selected'] = is_selectable(item) and previous_selection.get((item['kind'], item['url']), True)
             items.append(item)
         return items
 
 
 async def run_crawl(run_id: str, cancel_event: asyncio.Event) -> None:
+    from fastapi import HTTPException
+    from open_webui.utils.widget_evidence import publish_discovery
+    from open_webui.utils.widget_security.connections import effect_context
+
     run = await ChatWidgetCrawlRuns.get_run_by_id(run_id)
     if not run:
         return
@@ -686,13 +713,15 @@ async def run_crawl(run_id: str, cancel_event: asyncio.Event) -> None:
 
         previous_run = await ChatWidgetCrawlRuns.get_latest_completed_run(run.widget_id, exclude_run_id=run.id)
         previous_selection = await ChatWidgetCrawlItems.get_selection_map(previous_run.id) if previous_run else {}
-        await ChatWidgetCrawlItems.insert_items(run.id, run.widget_id, crawler.build_items(previous_selection))
-
+        crawler.check_cancel()
         crawler.phase = 'done'
-        await ChatWidgetCrawlRuns.finish_run(run.id, 'completed', crawler.progress)
+        await publish_discovery(effect_context.get(), crawler.build_items(previous_selection), crawler.progress)
         await ChatWidgetCrawlRuns.delete_old_runs(run.widget_id, KEEP_RUNS_PER_WIDGET)
     except CrawlCancelled:
         await ChatWidgetCrawlRuns.finish_run(run.id, 'cancelled', crawler.progress)
+    except HTTPException as error:
+        await ChatWidgetCrawlRuns.finish_run(run.id, 'cancelled' if error.status_code == 409 else 'failed',
+                                            crawler.progress, error='Widget crawl publication was withheld')
     except Exception as e:
         log.exception('Widget crawl %s failed', run.id)
         await ChatWidgetCrawlRuns.finish_run(run.id, 'failed', crawler.progress, error=(str(e) or 'Crawl failed')[:1000])

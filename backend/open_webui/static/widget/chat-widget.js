@@ -578,7 +578,9 @@
 					return response.json().then(function (data) {
 						var notice = data.detail && data.detail.widget_notice;
 						if (typeof notice !== 'string' || notice.length > 200) throw new Error('Widget request was rejected');
-						setMessageText(assistant, notice);
+						assistant.querySelector('.owui-bubble').textContent = notice;
+						assistant.dataset.widgetNotice = 'plain';
+						scrollMessages();
 					});
 				}
 				if (response.status === 422) {
@@ -982,6 +984,7 @@
         if (script.nonce) library.nonce = script.nonce;
         library.onload = function () {
             root.querySelectorAll('.owui-assistant').forEach(function (node) {
+                if (node.dataset.widgetNotice === 'plain') return;
                 var bubble = node.querySelector('.owui-bubble');
                 paintMessage(node, bubble._widgetText || '');
             });

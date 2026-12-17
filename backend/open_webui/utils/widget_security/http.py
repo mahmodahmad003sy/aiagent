@@ -16,8 +16,8 @@ from open_webui.utils.widget_security.policy import Operation, Outcome, PLATFORM
 
 
 def decide(context: WidgetContext | None, operation: Operation, resource_id: str,
-           destination: Destination, attributes: Attributes = Attributes()):
-    start = perf_counter()
+           destination: Destination, attributes: Attributes = Attributes(), *, started: float | None = None):
+    start = perf_counter() if started is None else started
     resource = Resource(resource_id, context.widget_id, context.owner_id) if context else None
     decision = evaluate(context, operation, resource, destination, attributes)
     record_decision(context, operation, decision, (perf_counter() - start) * 1000)

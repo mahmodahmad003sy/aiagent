@@ -244,6 +244,16 @@ export const extendWidgetKnowledge = (token: string, widgetId: string, runId: st
 	);
 
 export type WidgetUpload = { id: string; name: string; created_at?: number };
+export type HeldReviews = {
+	count: number;
+	items: { id: string; kind: string; reason: string; updated_at: number }[];
+};
+export const getHeldWidgetReviews = (token: string, widgetId: string) =>
+	request<HeldReviews>(token, `${encodeURIComponent(widgetId)}/knowledge/reviews`);
+export const dismissWidgetReview = (token: string, widgetId: string, id: string) =>
+	request<{ success: boolean }>(token, `${encodeURIComponent(widgetId)}/knowledge/reviews/${encodeURIComponent(id)}`, 'DELETE');
+export const rescanWidgetUpload = (token: string, widgetId: string, fileId: string) =>
+	request<WidgetUpload>(token, `${encodeURIComponent(widgetId)}/knowledge/uploads/${encodeURIComponent(fileId)}/rescan`, 'POST');
 export const listWidgetUploads = (token: string, widgetId: string) =>
 	request<WidgetUpload[]>(token, `${encodeURIComponent(widgetId)}/knowledge/uploads`);
 export const deleteWidgetUpload = (token: string, widgetId: string, fileId: string) =>

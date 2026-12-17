@@ -42,15 +42,21 @@ def start_job(
     run_id: str,
     kind: str,
     runner: Callable[[asyncio.Event], Awaitable[None]],
+    *,
+    attempt_id: str | None = None,
 ) -> WidgetJob:
     job = WidgetJob(widget_id=widget_id, run_id=run_id, kind=kind, cancel_event=asyncio.Event())
 
     async def wrapper() -> None:
+        from open_webui.models.chat_widget_crawl import crawl_attempt
+
+        token = crawl_attempt.set(attempt_id)
         heartbeat = asyncio.create_task(_heartbeat(run_id))
         try:
             await runner(job.cancel_event)
         finally:
             heartbeat.cancel()
+            crawl_attempt.reset(token)
             if _jobs.get(widget_id) is job:
                 _jobs.pop(widget_id, None)
 

@@ -14,6 +14,8 @@
 		extendWidgetKnowledge,
 		getWidgetCrawlItems,
 		getWidgetCrawlState,
+		getHeldWidgetReviews,
+		dismissWidgetReview,
 		saveWidgetCrawlConfig,
 		setWidgetCrawlSelection,
 		startWidgetCrawl,
@@ -21,7 +23,8 @@
 		type CrawlItem,
 		type CrawlItemKind,
 		type CrawlSettings,
-		type CrawlState
+		type CrawlState,
+		type HeldReviews
 	} from '$lib/apis/widgets/crawl';
 
 	import Spinner from '$lib/components/common/Spinner.svelte';
@@ -103,6 +106,33 @@
 	const WARNING_EXTRACT_STATUSES = ['no_text', 'skipped_limit'];
 
 	let loaded = false;
+	let heldReviews: HeldReviews | null = null;
+	let reviewError = '';
+	let reviewing = false;
+
+	async function loadReviews() {
+		reviewing = true;
+		reviewError = '';
+		try {
+			heldReviews = await getHeldWidgetReviews(localStorage.token, widget.id);
+		} catch (error) {
+			reviewError = String(error);
+		} finally {
+			reviewing = false;
+		}
+	}
+
+	async function dismissReview(id: string) {
+		reviewing = true;
+		try {
+			await dismissWidgetReview(localStorage.token, widget.id, id);
+			await loadReviews();
+		} catch (error) {
+			reviewError = String(error);
+		} finally {
+			reviewing = false;
+		}
+	}
 	let crawlState: CrawlState | null = null;
 	let items: CrawlItem[] = [];
 	let itemsKey = '';
@@ -430,6 +460,27 @@
 </script>
 
 <section class="mt-3 rounded-lg border border-gray-100 dark:border-gray-850">
+	<div class="space-y-2 border-b border-gray-100 px-4 py-3 text-sm dark:border-gray-850">
+		<div class="flex items-center justify-between gap-2">
+			<h3 class="font-medium">Held evidence {heldReviews ? `(${heldReviews.count})` : ''}</h3>
+			<button class="underline" disabled={reviewing} on:click={loadReviews}>Refresh reviews</button>
+		</div>
+		{#if reviewError}<p role="alert">{reviewError}</p>{/if}
+		{#if heldReviews?.count}
+			<p class="text-xs text-gray-500">Run Extend Knowledge to rescan selected website items. For a held upload, submit the original file again.</p>
+			<button class="underline disabled:opacity-50" on:click={extendKnowledge} disabled={!canExtend || reviewing}>
+				Rescan selected website items
+			</button>
+			{#each heldReviews.items as review (review.id)}
+				<div class="flex items-center justify-between gap-2 text-xs">
+					<span>{review.kind} · {review.reason} · {new Date(review.updated_at * 1000).toLocaleString()}</span>
+					<button class="underline" disabled={reviewing} on:click={() => dismissReview(review.id)}>Dismiss review</button>
+				</div>
+			{/each}
+		{:else if heldReviews}
+			<p class="text-xs text-gray-500">No held evidence.</p>
+		{/if}
+	</div>
 	<p class="px-4 pt-3 text-xs text-gray-500">
 		{$i18n.t(
 			'Crawling and knowledge updates continue if you refresh or close this page. A server restart interrupts the job; start it again after the server is available.'

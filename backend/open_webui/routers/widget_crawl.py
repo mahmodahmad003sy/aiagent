@@ -22,7 +22,7 @@ from open_webui.models.chat_widget_crawl import (
     ChatWidgetCrawlRunModel,
     ChatWidgetCrawlRuns,
     ChatWidgetCrawlSettings,
-    ChatWidgetKnowledgeItems,
+    crawl_attempt,
 )
 from open_webui.models.chat_widgets import ChatWidgetModel, ChatWidgets
 from open_webui.retrieval.web.utils import validate_url
@@ -38,8 +38,27 @@ from open_webui.utils.widget_security.pipeline import Destination
 from open_webui.utils.widget_security.policy import Operation
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError
 
 router = APIRouter(route_class=WidgetRoute)
+
+
+@router.get('/{widget_id}/knowledge/reviews')
+async def get_widget_reviews(widget_id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
+    from open_webui.utils.widget_security.owner_controls import held_reviews
+
+    widget = await _get_owned_widget(widget_id, user, db)
+    return await held_reviews(widget.id)
+
+
+@router.delete('/{widget_id}/knowledge/reviews/{review_id}')
+async def dismiss_widget_review(widget_id: str, review_id: str,
+                                user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
+    from open_webui.utils.widget_security.owner_controls import dismiss_review
+
+    widget = await _get_owned_widget(widget_id, user, db)
+    await dismiss_review(widget.id, review_id)
+    return {'success': True}
 
 JOB_ALREADY_RUNNING = 'A crawl or Extend Knowledge job is already running for this widget'
 LOCAL_UPLOAD_LIMIT = 20 * 1024 * 1024
@@ -96,6 +115,15 @@ async def upload_widget_knowledge(request: Request, widget_id: str, file: Upload
                 request, owner, knowledge_id, widget.id,
                 SimpleNamespace(url='', kind='upload'), name, FILE_TYPE_TO_CONTENT_TYPE[extension], data,
             )
+            if outcome == 'embedded':
+                from open_webui.utils.widget_evidence import discard_staged, publish_reviews
+
+                try:
+                    await publish_reviews(context, knowledge_id, {file_id})
+                except BaseException:
+                    await discard_staged(context, file_id)
+                    await remove_knowledge_file(knowledge_id, file_id)
+                    raise
     except TimeoutError:
         raise HTTPException(429, 'Widget indexing reached its time limit') from None
     finally:
@@ -116,8 +144,56 @@ async def delete_widget_upload(widget_id: str, file_id: str, user=Depends(get_ve
             or metadata.get('widget_crawl_kind') != 'upload'
             or not await Knowledges.has_file(widget.knowledge_id, file_id)):
         raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    from open_webui.utils.widget_evidence import revoke_source
+
+    await revoke_source(build_context(widget, Actor.OWNER, user=user), widget.knowledge_id, file_id=file_id)
     await remove_knowledge_file(widget.knowledge_id, file_id)
     return {'success': True}
+
+
+@router.post('/{widget_id}/knowledge/uploads/{file_id}/rescan')
+async def rescan_widget_upload(request: Request, widget_id: str, file_id: str,
+                               user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
+    from open_webui.utils.widget_evidence import discard_staged, publish_reviews, revoke_source
+    from open_webui.utils.widget_security.budgets import job_budget
+    from open_webui.utils.widget_security.connections import effect_context
+
+    widget = await _get_owned_widget(widget_id, user, db)
+    owner = await Users.get_user_by_id(widget.user_id, db=db)
+    file = await Files.get_file_by_id(file_id)
+    metadata = ((file.meta or {}).get('data') or {}) if file else {}
+    if (not owner or not widget.knowledge_id or not file or file.path or file.user_id != widget.user_id
+            or metadata.get('widget_id') != widget.id or metadata.get('widget_crawl_kind') != 'upload'
+            or not await Knowledges.has_file(widget.knowledge_id, file_id)):
+        raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    content = (file.data or {}).get('content')
+    if not isinstance(content, str):
+        raise HTTPException(409, 'Upload the original document again')
+    context = bind_context(request, widget, Actor.OWNER, user=user)
+    token = effect_context.set(context)
+    try:
+        async with job_budget(widget.user_id, widget.id, 'upload'):
+            replacement, outcome, error = await add_document_to_knowledge(
+                request, owner, widget.knowledge_id, widget.id, SimpleNamespace(url='', kind='upload'),
+                file.filename, (file.meta or {}).get('content_type', 'text/plain'),
+                content.encode('utf-8'), stored_text=content,
+            )
+            if outcome in {'no_text', 'quarantined'}:
+                await revoke_source(context, widget.knowledge_id, file_id=file_id)
+                await remove_knowledge_file(widget.knowledge_id, file_id)
+            if outcome != 'embedded':
+                raise HTTPException(422, error or 'Widget evidence was withheld')
+            try:
+                retired = await publish_reviews(context, widget.knowledge_id, {replacement}, replaces=file_id)
+            except BaseException:
+                await discard_staged(context, replacement)
+                await remove_knowledge_file(widget.knowledge_id, replacement)
+                raise
+            for old_id in retired:
+                await remove_knowledge_file(widget.knowledge_id, old_id)
+    finally:
+        effect_context.reset(token)
+    return {'id': replacement, 'name': file.filename}
 
 
 class CrawlSummary(BaseModel):
@@ -206,6 +282,8 @@ async def _run_authorized_job(widget_id, run_id, user_id, trace_id, runner, canc
         return
     from open_webui.utils.widget_security.budgets import job_budget
     from open_webui.utils.widget_security.connections import effect_context
+    if not run.attempt_id or run.attempt_id != crawl_attempt.get():
+        return
 
     effect_token = effect_context.set(context)
     try:
@@ -228,6 +306,8 @@ async def get_crawl_state(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    from open_webui.utils.widget_evidence import count_published_crawl
+
     widget = await _get_owned_widget(widget_id, user, db)
     await ChatWidgetCrawlRuns.expire_stale_runs(widget.id, db=db)
 
@@ -242,7 +322,7 @@ async def get_crawl_state(
         results_run=results_run,
         summary=summary,
         knowledge_id=widget.knowledge_id,
-        knowledge_item_count=await ChatWidgetKnowledgeItems.count_items_by_widget_id(widget.id, db=db),
+        knowledge_item_count=await count_published_crawl(build_context(widget, Actor.OWNER, user=user)),
     )
 
 
@@ -286,11 +366,15 @@ async def start_crawl(
         if await ChatWidgetCrawlRuns.get_active_run(widget.id, db=db):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=JOB_ALREADY_RUNNING)
 
-        run = await ChatWidgetCrawlRuns.create_run(widget.id, user.id, config.settings, db=db)
+        try:
+            run = await ChatWidgetCrawlRuns.create_run(widget.id, user.id, config.settings, db=db)
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(409, JOB_ALREADY_RUNNING) from None
         run_id = run.id
         start_job(widget.id, run_id, 'crawl', lambda cancel_event: _run_authorized_job(
             widget.id, run_id, user.id, context.trace_id, lambda event: run_crawl(run_id, event), cancel_event,
-        ))
+        ), attempt_id=run.attempt_id)
 
     return run
 
@@ -321,9 +405,11 @@ async def set_crawl_selection(
     if run.extend_status in ACTIVE_STATUSES:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Wait until Extend Knowledge finishes')
 
-    await ChatWidgetCrawlItems.set_selected(
+    changed = await ChatWidgetCrawlItems.set_selected(
         run.id, form_data.selected, item_ids=form_data.item_ids, kind=form_data.kind, db=db
     )
+    if changed is None:
+        raise HTTPException(409, 'Wait until Extend Knowledge finishes')
     return CrawlSummary(**await ChatWidgetCrawlItems.get_summary(run.id, db=db))
 
 
@@ -371,7 +457,13 @@ async def extend_widget_knowledge(
         if await ChatWidgetCrawlRuns.get_active_run(widget.id, db=db):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=JOB_ALREADY_RUNNING)
 
-        started = await ChatWidgetCrawlRuns.start_extend(run.id, db=db)
+        try:
+            started = await ChatWidgetCrawlRuns.start_extend(run.id, db=db)
+        except IntegrityError:
+            await db.rollback()
+            raise HTTPException(409, JOB_ALREADY_RUNNING) from None
+        if started is None:
+            raise HTTPException(409, JOB_ALREADY_RUNNING)
         run_id_value = run.id
         start_job(
             widget.id,
@@ -381,6 +473,7 @@ async def extend_widget_knowledge(
                 widget.id, run_id_value, user.id, context.trace_id,
                 lambda event: run_extend(request, run_id_value, event), cancel_event, extend=True,
             ),
+            attempt_id=started.attempt_id,
         )
 
     return started

@@ -2,10 +2,11 @@
 import ast
 import asyncio
 import logging
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,6 +22,8 @@ class Item(SimpleNamespace):
 
 class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
     def setup_sync(self, selected=False):
+        sys.path.insert(0, str(ROOT / 'backend'))
+        self.addCleanup(sys.path.remove, str(ROOT / 'backend'))
         ns = {}
         isolated('backend/open_webui/utils/widget_crawl_urls.py', ns)
         isolated('backend/open_webui/utils/widget_knowledge_sync.py', ns)
@@ -41,30 +44,38 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
         sync=ns['KnowledgeSync'](None,Item(id='run',settings=Item(max_file_size_mb=20,max_total_size_mb=500,request_timeout=20)), Item(id='widget'),None,asyncio.Event())
         sync.save_progress=AsyncMock()
         self.documents=[]
-        async def ingest(fetcher,knowledge,item,existing):
+        async def ingest(fetcher,knowledge,item):
             if item.kind=='resource':
                 _,_,body=await sync.build_document(fetcher,item)
                 self.documents.append(body.decode())
-            return 'embedded',None
+            return item.kind, 'embedded', None
         sync.sync_item=ingest
         return sync,ns
 
     async def test_excluded_file_has_searchable_metadata_without_download(self):
         sync,ns=self.setup_sync()
-        await sync.run_sync()
+        publish = AsyncMock(return_value=['old-full-file'])
+        with patch.dict(sys.modules, {'open_webui.utils.widget_evidence': SimpleNamespace(
+            publish_reviews=publish, discard_staged=AsyncMock(),
+        )}):
+            await sync.run_sync()
         self.fetch.assert_not_awaited()
         self.deleted.assert_awaited_once_with('knowledge','old-full-file')
         text=self.documents[0]
         for value in ['Prices for 2000 products.pdf','https://example.com/download?id=9','https://example.com/catalog','Catalog','Wholesale prices','excluded by owner']:
             self.assertIn(value,text)
-        ns['ChatWidgetCrawlItems'].set_extract_status.assert_awaited_once_with('crawl','metadata_only',None)
+        self.assertEqual(publish.await_args.kwargs['item_statuses']['crawl'], ('metadata_only', None))
 
     async def test_selected_file_keeps_metadata_and_content_status(self):
         sync,ns=self.setup_sync(selected=True)
-        await sync.run_sync()
+        publish = AsyncMock(return_value=[])
+        with patch.dict(sys.modules, {'open_webui.utils.widget_evidence': SimpleNamespace(
+            publish_reviews=publish, discard_staged=AsyncMock(),
+        )}):
+            await sync.run_sync()
         self.deleted.assert_not_awaited()
         self.assertIn('indexed separately', self.documents[0])
-        ns['ChatWidgetCrawlItems'].set_extract_status.assert_awaited_once_with('crawl','embedded',None)
+        self.assertEqual(publish.await_args.kwargs['item_statuses']['crawl'], ('embedded', None))
 
 class SourceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -114,11 +125,15 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             await cancel.wait()
         async def request():
             return ns['start_job']('widget','run','crawl',runner)
-        job=await request()
-        await started.wait()
-        self.assertFalse(job.task.done())
-        ns['request_cancel']('widget')
-        await job.task
+        from contextvars import ContextVar
+        with patch.dict(sys.modules, {'open_webui.models.chat_widget_crawl': SimpleNamespace(
+            crawl_attempt=ContextVar('test_crawl_attempt', default=None),
+        )}):
+            job=await request()
+            await started.wait()
+            self.assertFalse(job.task.done())
+            ns['request_cancel']('widget')
+            await job.task
         self.assertNotIn('widget',ns['_jobs'])
 
 if __name__=='__main__':unittest.main()

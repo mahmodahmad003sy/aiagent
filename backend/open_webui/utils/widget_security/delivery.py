@@ -113,7 +113,7 @@ def restored_text(value, role, urls=(), *, private_tools=False):
     return value if text_is_approved(value, private_tools=private_tools) and not _RAW_TAG.search(html.unescape(value)) else BLOCKED_REPLY
 
 
-def app_data_is_approved(value):
+def app_data_is_approved(value, *, model_bound=False):
     """Check structured data without treating reviewed app markup as chat prose."""
     stack = [value]
     chars = 0
@@ -131,8 +131,14 @@ def app_data_is_approved(value):
             for key, child in item.items():
                 if not isinstance(key, str):
                     return False
-                if child not in (None, '') and key.lower().replace('_', '') in {
+                normalized = re.sub(r'[^a-z0-9]', '', key.lower()) if model_bound else key.lower().replace('_', '')
+                if child not in (None, '') and normalized in {
                     'rpctoken', 'password', 'passcode', 'accesstoken', 'apikey', 'sessioncapability',
+                }:
+                    return False
+                if model_bound and child not in (None, '') and normalized in {
+                    'authorization', 'cookie', 'setcookie', 'refreshtoken', 'token', 'secret',
+                    'credential', 'credentials', 'privatekey', 'sessionid', 'assertion', 'widgetactiongrants',
                 }:
                     return False
                 stack.extend((key, child))

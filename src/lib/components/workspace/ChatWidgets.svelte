@@ -37,6 +37,7 @@
 	import WidgetUploads from '$lib/components/workspace/WidgetUploads.svelte';
 	import WidgetFeedback from '$lib/components/workspace/WidgetFeedback.svelte';
 	import WidgetCrawl from '$lib/components/workspace/WidgetCrawl.svelte';
+	import WidgetSecurity from '$lib/components/workspace/WidgetSecurity.svelte';
 	import Clipboard from '$lib/components/icons/Clipboard.svelte';
 	import GarbageBin from '$lib/components/icons/GarbageBin.svelte';
 	import ArrowPath from '$lib/components/icons/ArrowPath.svelte';
@@ -1416,6 +1417,9 @@
 
 		{#if selectedWidget}
 			{#key selectedWidget.id}
+				<div style:display={configTab === 'sources' || configTab === 'feedback' ? 'none' : undefined}>
+					<WidgetSecurity widgetId={selectedWidget.id} />
+				</div>
 				<div style:display={configTab !== 'sources' ? 'none' : undefined}>
 					<WidgetCrawl widget={selectedWidget} />
 					<WidgetUploads widgetId={selectedWidget.id} />

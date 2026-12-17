@@ -4,7 +4,7 @@ import os
 from enum import StrEnum
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, AfterValidator
 
 
 class Operation(StrEnum):
@@ -51,13 +51,35 @@ class RestrictableOperation(StrEnum):
 
 
 RESTRICTABLE_OPERATIONS = frozenset(RestrictableOperation)
-PLATFORM_REVISION = 2
+PLATFORM_REVISION = 3
 PLATFORM_MESSAGE_LIMIT = 20_000
+PLATFORM_TURN_RATE = 60
 CLASSIFIER_MODE = ClassifierMode(os.getenv('WIDGET_CLASSIFIER_MODE', ClassifierMode.ENFORCE))
 
 
 Topic = Annotated[str, Field(strict=True, min_length=1, max_length=48, pattern=r'^[a-z][a-z0-9_-]*$')]
 Jurisdiction = Annotated[str, Field(strict=True, pattern=r'^[A-Z]{2}(?:-[A-Z0-9]{1,6})?$')]
+SelectionKey = Annotated[str, Field(strict=True, pattern=r'^[0-9a-f]{64}$')]
+
+
+def plain_notice(value):
+    from open_webui.utils.widget_security.credentials import contains_likely_secret
+
+    if any(ord(char) < 32 or ord(char) == 127 for char in value) or contains_likely_secret(value):
+        raise ValueError('Use plain text without credentials')
+    return value
+
+
+Notice = Annotated[str, Field(strict=True, min_length=1, max_length=200), AfterValidator(plain_notice)]
+
+
+class ScopeNotices(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    refusal_en: Notice | None = None
+    refusal_ar: Notice | None = None
+    clarification_en: Notice | None = None
+    clarification_ar: Notice | None = None
 
 
 class PolicyOverride(BaseModel):
@@ -67,6 +89,10 @@ class PolicyOverride(BaseModel):
     max_message_chars: Annotated[int, Field(strict=True, gt=0, le=PLATFORM_MESSAGE_LIMIT)] | None = None
     allowed_topics: Annotated[frozenset[Topic], Field(max_length=32)] | None = None
     allowed_jurisdictions: Annotated[frozenset[Jurisdiction], Field(max_length=16)] | None = None
+    allowed_knowledge_items: Annotated[frozenset[SelectionKey], Field(max_length=256)] | None = None
+    allowed_actions: Annotated[frozenset[SelectionKey], Field(max_length=128)] | None = None
+    max_turns_per_minute: Annotated[int, Field(strict=True, gt=0, le=PLATFORM_TURN_RATE)] | None = None
+    scope_notices: ScopeNotices | None = None
 
     @property
     def requires_scope(self) -> bool:

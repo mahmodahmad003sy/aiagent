@@ -42,6 +42,7 @@ class WidgetTurn:
         self.final_text: Optional[str] = None
         self.content = ''
         self.approved_source_urls: list[str] = []
+        self.evidence_ids: set[str] = set()
         self.error: Optional[str] = None
         self.usage: Optional[dict] = None
         self.sources: dict[str, str] = {}
@@ -57,6 +58,7 @@ class WidgetTurn:
         self.error = message
         self.text_parts.clear()
         self.final_text = None
+        self.approved_source_urls = []
         self.clear_events()
 
     async def prepare(self, context, *, previous_scope=None):
