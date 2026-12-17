@@ -57,12 +57,14 @@ async def run_fixture():
     from open_webui.internal.db import Base, engine, async_engine
     from open_webui.models.auths import Auths
     from open_webui.models.chat_widgets import ChatWidgetForm, ChatWidgetMessageForm, ChatWidgetUpdateForm
-    from open_webui.routers import chats, ollama, openai, widget_crawl, widgets
+    from open_webui.routers import chats, ollama, openai, retrieval, widget_crawl, widgets
     from open_webui.socket import main as sockets
     from open_webui.utils import chat, middleware
     from open_webui.utils.auth import get_password_hash
     from open_webui.utils.mcp import widget_apps
-    from open_webui.utils.widget_security import budgets
+    from open_webui.utils.widget_security import budgets, classification
+    from open_webui.utils.widget_security.connections import effect_context
+    from open_webui.utils.widget_security.context import Actor, build_context
     from open_webui.utils.widget_security.delivery import BLOCKED_REPLY, WIDGET_ERROR_MESSAGE
 
     check = unittest.TestCase()
@@ -83,6 +85,27 @@ async def run_fixture():
     knowledge = await widget(first, 'knowledge')
     await widgets.ChatWidgets.set_knowledge_id(knowledge.id, 'fixture-collection')
     app_widget = await widget(second, 'app', mcp_apps_enabled=True, mcp_app_tool_ids=[BRIDGE])
+    cases = json.loads((Path(__file__).parent / 'fixtures/stage07-policy.json').read_text(encoding='utf-8'))
+    by_text = {case['text']: case for case in cases}
+    detector_marker = 'SYNTHETIC-DETECTOR-MARKER'
+    cited_url = SOURCE_URL
+
+    async def moderation(text):
+        return by_text.get(text, {}).get('moderation', 'clear')
+
+    async def injection(text):
+        return detector_marker in text
+
+    async def sensitive_data(_text):
+        return False
+
+    async def scope(payload):
+        if payload.is_answer:
+            return {'topic': 'law', 'jurisdictions': ['SY'], 'needs_clarification': False}
+        case = by_text[payload.text]
+        if case.get('previous'):
+            check.assertEqual(payload.previous_scope.jurisdictions, ('SY',))
+        return case['scope']
     model_calls, searches, tool_calls, discoveries = [], [], [], []
     paused_turn = asyncio.get_running_loop().create_future()
     release_model = asyncio.Event()
@@ -115,7 +138,7 @@ async def run_fixture():
     async def lookup(**kwargs):
         searches.append((kwargs['user'].id, kwargs['items']))
         check.assertEqual(kwargs['items'][0]['id'], 'fixture-collection')
-        return [{'source': {'name': 'Fixture guide', 'url': SOURCE_URL},
+        return [{'source': {'name': 'Fixture guide', 'url': cited_url},
                  'document': ['fixture-page-marker'], 'metadata': [{}]}]
 
     async def discover(request, ids, user, *args, **kwargs):
@@ -197,6 +220,7 @@ async def run_fixture():
         replace(middleware, 'get_tools', discover)
         replace(middleware, 'connect_mcp_server', connect_mcp)
         replace(widget_crawl, 'start_job', start_crawl_job)
+        replace(classification, 'detectors', classification.Detectors(moderation, injection, scope, sensitive_data))
 
         plain_result = await post(plain, 'fixture-first-question', 'visitor-a')
         check.assertEqual(plain_result.content, 'Fixture answer plain')
@@ -452,6 +476,74 @@ async def run_fixture():
         with check.assertRaises(ValueError):
             await widget_apps.submit(event['widget_app']['id'], private.session_id, 'login', {'password': 'fixture'})
         client.session.call_tool.assert_not_awaited()
+
+        # Stage 07 drives the real pre-write, lookup, provider, and session paths.
+        scoped_widget = await widget(first, 'scope fixture', security_policy={
+            'allowed_topics': ['law'], 'allowed_jurisdictions': ['SY'],
+        })
+        support_widget = await widget(first, 'stage 07 support')
+        await widgets.ChatWidgets.set_knowledge_id(scoped_widget.id, 'fixture-collection')
+        scoped_turn = None
+        for case in cases[:8]:
+            target = scoped_widget if case['policy'] == 'syria' else support_widget
+            follow = scoped_turn if case.get('previous') else None
+            effect_counts = len(model_calls), len(searches), len(tool_calls), len(discoveries)
+            if case['expected'] == 'allow':
+                result = await post(target, case['text'], 'visitor-s07',
+                                    session=follow.session_id if follow else None,
+                                    capability=follow.session_capability if follow else None)
+                check.assertFalse(result.error, case['id'])
+                if case['id'] == 'S07-03':
+                    scoped_turn = result
+            else:
+                with patch.object(widgets.ChatWidgetSessions, 'insert_new_session', AsyncMock()) as new_session:
+                    with check.assertRaises(HTTPException) as rejection:
+                        await post(target, case['text'], 'visitor-s07')
+                    new_session.assert_not_awaited()
+                check.assertEqual(rejection.exception.status_code, 403, case['id'])
+                check.assertEqual(rejection.exception.detail['widget_decision'], case['expected'])
+                check.assertEqual((len(model_calls), len(searches), len(tool_calls), len(discoveries)), effect_counts)
+                if case['id'] == 'S07-02':
+                    check.assertIn('النطاق', rejection.exception.detail['widget_notice'])
+
+        with patch.object(classification, 'detectors', classification.Detectors(moderation, injection)):
+            before_failure = len(model_calls), len(searches)
+            with check.assertRaises(HTTPException) as unavailable:
+                await post(scoped_widget, cases[2]['text'], 'visitor-s07')
+            check.assertEqual(unavailable.exception.status_code, 503)
+            check.assertEqual((len(model_calls), len(searches)), before_failure)
+            end_form = widgets.PublicWidgetSessionEndForm(
+                session_id=scoped_turn.session_id, visitor_id='visitor-s07', widget_id=scoped_widget.id,
+                session_capability=scoped_turn.session_capability,
+            )
+            async with AsyncClient(transport=ASGITransport(app=main.app), base_url='http://test.invalid') as http:
+                ended = await http.post('/api/v1/widgets/public/session/end', json=end_form.model_dump(),
+                                        headers={'X-Widget-Token': scoped_widget.token})
+            check.assertEqual(ended.status_code, 204)
+            closed = await widgets.ChatWidgetSessions.get_session_by_id_and_widget_id(scoped_turn.session_id, scoped_widget.id)
+            check.assertIsNotNone(closed.ended_at)
+
+        cited_url = f'https://example.invalid/{detector_marker}'
+        quarantined = await post(knowledge, 'stage 07 metadata check', 'visitor-s07-quarantine')
+        check.assertNotIn(detector_marker, repr(model_calls[-1]))
+        check.assertNotIn(detector_marker, quarantined.content)
+        check.assertNotIn('fixture-page-marker', repr(model_calls[-1]))
+        cited_url = SOURCE_URL
+
+        token = effect_context.set(build_context(knowledge, Actor.OWNER, user=first))
+        try:
+            main.app.state.main_loop = asyncio.get_running_loop()
+            doc = retrieval.Document(page_content='Synthetic paragraph. ' * 35 + detector_marker, metadata={})
+            config = {'rag.embedding_engine': 'openai', 'rag.embedding_model': 'fixture'}
+            vector_client = AsyncMock(side_effect=AssertionError('Quarantined bytes reached storage'))
+            with patch.object(retrieval, 'get_vector_db_client', vector_client):
+                with check.assertRaises(HTTPException) as quarantine:
+                    await asyncio.to_thread(retrieval.save_docs_to_vector_db,
+                                            request(), [doc], 'fixture', config, split=False)
+                vector_client.assert_not_called()
+            check.assertEqual(quarantine.exception.status_code, 422)
+        finally:
+            effect_context.reset(token)
 
         # Ordinary password sign-in uses its existing endpoint and session token.
         password = 'Synthetic-Regular-Login-91!'

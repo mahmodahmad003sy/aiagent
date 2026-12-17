@@ -5,13 +5,14 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from fastapi import HTTPException
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'backend'))
 
 from open_webui.utils.widget_security.context import Actor, build_context
+from open_webui.utils.widget_security import classification
 from open_webui.utils.widget_security.delivery import (
     BLOCKED_REPLY, WIDGET_ERROR_MESSAGE, answer_is_approved, approve_app_data, approve_input,
 )
@@ -20,14 +21,14 @@ from open_webui.utils.widget_security.policy import Operation, Outcome
 from open_webui.utils.widget_stream import WidgetTurn
 
 
-class DeliveryTests(unittest.TestCase):
+class DeliveryTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         widget = SimpleNamespace(id='widget', user_id='owner', model_id='model', knowledge_id=None,
                                  security_policy=None, security_policy_revision=0)
         session = SimpleNamespace(id='session', visitor_id='visitor', widget_id=widget.id)
         self.context = build_context(widget, Actor.VISITOR, session=session, turn_id='turn')
 
-    def test_s06_01_split_marker_stays_in_staging(self):
+    async def test_s06_01_split_marker_stays_in_staging(self):
         from open_webui.utils.widget_security.delivery import project_owner_turn
 
         turn = WidgetTurn('turn')
@@ -36,7 +37,7 @@ class DeliveryTests(unittest.TestCase):
                                'data': {'type': 'response.output_text.delta', 'delta': piece}})
             self.assertTrue(turn.queue.empty())
             self.assertEqual(turn.content, '')
-        turn.prepare(self.context)
+        await turn.prepare(self.context)
         self.assertEqual(turn.content, BLOCKED_REPLY)
         self.assertFalse(turn.text_parts)
         turn.release()
@@ -72,12 +73,12 @@ class DeliveryTests(unittest.TestCase):
         with self.assertRaises(HTTPException):
             approve_app_data(self.context, {'structuredContent': {'summary': 'My password is fixture-only-marker'}})
 
-    def test_s06_04_errors_and_reasoning_are_not_released(self):
+    async def test_s06_04_errors_and_reasoning_are_not_released(self):
         turn = WidgetTurn('turn')
         turn.handle_event({'type': 'response:completion',
                            'data': {'type': 'response.output_text.delta', 'delta': 'unfinished output'}})
         turn.handle_event({'type': 'chat:message:error', 'data': {'error': {'content': 'fixture-provider-error'}}})
-        turn.prepare(self.context)
+        await turn.prepare(self.context)
         turn.release()
         self.assertFalse(turn.text_parts)
         self.assertEqual(turn.queue.get_nowait(), {'widget_error': {'message': WIDGET_ERROR_MESSAGE}})
@@ -87,7 +88,10 @@ class DeliveryTests(unittest.TestCase):
         finished.capture_output([{'type': 'reasoning', 'content': [{'text': 'fixture-reasoning'}]},
                                  {'type': 'message', 'role': 'assistant',
                                   'content': [{'type': 'output_text', 'text': 'Approved answer'}]}])
-        finished.prepare(self.context)
+        adapters = classification.Detectors(moderation=AsyncMock(return_value='clear'),
+                                            sensitive_data=AsyncMock(return_value=False))
+        with patch.object(classification, 'detectors', adapters):
+            await finished.prepare(self.context)
         self.assertEqual(finished.content, 'Approved answer')
 
 

@@ -66,7 +66,7 @@ class KnowledgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('indexed separately', self.documents[0])
         ns['ChatWidgetCrawlItems'].set_extract_status.assert_awaited_once_with('crawl','embedded',None)
 
-class SourceTests(unittest.TestCase):
+class SourceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         import sys
         sys.path.insert(0, str(ROOT / 'backend'))
@@ -74,31 +74,32 @@ class SourceTests(unittest.TestCase):
         from open_webui.utils.widget_security import delivery
 
         self.ns = isolated('backend/open_webui/utils/widget_stream.py', {
-            'approved_answer': lambda context, text, urls: text if delivery.answer_is_approved(text, urls) else '',
+            'approved_answer': AsyncMock(side_effect=lambda context, text, urls, **kwargs:
+                                         text if delivery.answer_is_approved(text, urls) else ''),
             'safe_http_url': delivery.safe_http_url, 'text_is_approved': delivery.text_is_approved,
             'MAX_ANSWER_BYTES': delivery.MAX_ANSWER_BYTES, 'WIDGET_ERROR_MESSAGE': delivery.WIDGET_ERROR_MESSAGE,
         })
         self.turn=self.ns['WidgetTurn']('message')
-    def test_source_links_are_in_final_stream_and_persisted_content(self):
+    async def test_source_links_are_in_final_stream_and_persisted_content(self):
         self.turn.add_source({'source':{'name':'Product'},'metadata':[{'source_url':'https://example.com/product?id=9'}]})
         self.turn.handle_event({'type':'chat:completion','data':{'done':True,'output':[
             {'type': 'message', 'role': 'assistant', 'content': [{'type': 'output_text', 'text': 'The price is 25.'}]}]}})
         self.assertTrue(self.turn.queue.empty())
-        self.turn.prepare(None)
+        await self.turn.prepare(None)
         self.turn.release()
         self.assertIn('[Product](<https://example.com/product?id=9>)',self.turn.content)
         self.assertEqual(self.turn.queue.get_nowait()['choices'][0]['delta']['content'], self.turn.content)
         self.assertEqual(self.turn.queue.get_nowait()['widget_final']['content'],self.turn.content)
-    def test_no_fabricated_links_and_unsafe_urls_rejected(self):
+    async def test_no_fabricated_links_and_unsafe_urls_rejected(self):
         self.turn.add_source({'source':{'url':'javascript:alert(1)'}})
         self.turn.final_text='Answer without a source.'
-        self.turn.prepare(None)
+        await self.turn.prepare(None)
         self.assertEqual(self.turn.content,'Answer without a source.')
-    def test_existing_links_not_repeated_and_late_source_emitted(self):
+    async def test_existing_links_not_repeated_and_late_source_emitted(self):
         self.turn.final_text='[Product](https://example.com/p)'
         self.turn.add_source({'source':{'name':'Product','url':'https://example.com/p'}})
         self.assertTrue(self.turn.queue.empty())
-        self.turn.prepare(None)
+        await self.turn.prepare(None)
         self.turn.release()
         self.assertNotIn('Source links',self.turn.content)
         self.assertEqual(self.turn.queue.get_nowait()['choices'][0]['delta']['content'],self.turn.content)

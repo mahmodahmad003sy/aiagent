@@ -59,7 +59,7 @@ class WidgetTurn:
         self.final_text = None
         self.clear_events()
 
-    def prepare(self, context):
+    async def prepare(self, context, *, previous_scope=None):
         text = self.final_text if self.final_text is not None else ''.join(self.text_parts)
         self.final_text = None
         self.text_parts.clear()
@@ -75,7 +75,7 @@ class WidgetTurn:
             label = re.sub(r'[\[\]\\\r\n<>]', ' ', title).strip()[:160] or 'Source'
             links.append(f'- [{label}](<{url}>)')
         candidate = text + ('\n\n**Source links**\n' + '\n'.join(links) if links else '')
-        self.content = approved_answer(context, candidate, self.sources)
+        self.content = await approved_answer(context, candidate, self.sources, previous_scope=previous_scope)
         if self.content == candidate:
             self.approved_source_urls = list(self.sources)
 

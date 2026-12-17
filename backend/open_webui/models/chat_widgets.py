@@ -269,6 +269,8 @@ class ChatWidgetMessage(Base):
     error = Column(JSON, nullable=True)
     usage = Column(JSON, nullable=True)
     approved_source_urls = Column(JSON, nullable=True)
+    approved_scope = Column(JSON(none_as_null=True), nullable=True)
+    content_policy_revision = Column(Text, nullable=True)
     created_at = Column(BigInteger, nullable=False, index=True)
     updated_at = Column(BigInteger, nullable=False)
 
@@ -362,6 +364,7 @@ class ChatWidgetMessageModel(BaseModel):
     error: Optional[dict | str] = None
     usage: Optional[dict] = None
     approved_source_urls: list[str] | None = None
+    content_policy_revision: str | None = Field(default=None, exclude=True)
     created_at: int
     updated_at: int
 
@@ -724,6 +727,20 @@ class ChatWidgetSessionTable:
 
 
 class ChatWidgetMessageTable:
+    async def get_latest_user_scope(self, session_id: str, widget_id: str, policy_revision: str, db=None):
+        async with get_async_db_context(db) as db:
+            result = await db.execute(
+                select(ChatWidgetMessage.approved_scope, ChatWidgetMessage.created_at, ChatWidgetMessage.content_policy_revision)
+                .filter_by(session_id=session_id, widget_id=widget_id, role='user')
+                .order_by(ChatWidgetMessage.created_at.desc())
+                .limit(2)
+            )
+            latest = result.all()
+            # Older timestamps have second precision. A tie cannot establish the latest turn.
+            if (latest and latest[0].content_policy_revision == policy_revision
+                    and (len(latest) == 1 or latest[0].created_at > latest[1].created_at)):
+                return latest[0].approved_scope
+
     async def get_message_by_id(self, message_id: str, db: Optional[AsyncSession] = None) -> ChatWidgetMessageModel | None:
         async with get_async_db_context(db) as db:
             message = await db.get(ChatWidgetMessage, message_id)
@@ -737,6 +754,8 @@ class ChatWidgetMessageTable:
         db: Optional[AsyncSession] = None,
         *,
         message_id: Optional[str] = None,
+        approved_scope: dict | None = None,
+        content_policy_revision: str | None = None,
     ) -> ChatWidgetMessageModel:
         async with get_async_db_context(db) as db:
             now = int(time.time())
@@ -746,6 +765,8 @@ class ChatWidgetMessageTable:
                 widget_id=widget_id,
                 created_at=now,
                 updated_at=now,
+                approved_scope=approved_scope,
+                content_policy_revision=content_policy_revision,
                 **form_data.model_dump(),
             )
             db.add(message)
@@ -774,6 +795,8 @@ class ChatWidgetMessageTable:
                 return
             message.content = content
             message.error = error
+            message.approved_scope = None
+            message.content_policy_revision = None
             message.updated_at = int(time.time())
             await db.commit()
 

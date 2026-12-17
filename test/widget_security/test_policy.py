@@ -117,7 +117,7 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
             execute_decisions = [row for row in decisions if row['operation'] == 'execute']
             self.assertGreaterEqual(len(execute_decisions), 2)
             self.assertEqual({(row['decision'], row['policy_revision']) for row in execute_decisions},
-                             {('allow' if allowed else 'deny', '1.4')})
+                             {('allow' if allowed else 'deny', '2.4')})
             self.assertEqual(response.status_code, 200 if allowed else 403)
         model_tool.assert_awaited_once()
         self.tool.assert_awaited_once()

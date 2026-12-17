@@ -14,6 +14,7 @@ from open_webui.utils.widget_security.policy import (
     RESTRICTABLE_OPERATIONS,
     ClassifierDecision,
     ClassifierMode,
+    ContentFinding,
     Operation,
     Outcome,
 )
@@ -36,6 +37,8 @@ class Reason(StrEnum):
     CONFIRMATION_REQUIRED = 'confirmation_required'
     DESTINATION_NOT_APPROVED = 'destination_not_approved'
     CONTENT_NOT_APPROVED = 'content_not_approved'
+    CONTENT_CLASSIFICATION = 'content_classification'
+    CONTENT_CHECK_UNAVAILABLE = 'content_check_unavailable'
 
 
 class Destination(StrEnum):
@@ -63,6 +66,7 @@ class Attributes:
     confirmation_required: bool = False
     confirmed: bool = False
     content_approved: bool | None = None
+    content_finding: ContentFinding | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +140,11 @@ def evaluate(context: WidgetContext | None, operation: Operation | str, resource
             return decision(Outcome.DENY, Reason.OUT_OF_SCOPE)
         if size > limit:
             return decision(Outcome.LIMIT, Reason.MESSAGE_LIMIT, message_limit=limit)
+
+    if operation is not Operation.END_SESSION and attributes.content_finding not in (None, ContentFinding.CLEAR):
+        if attributes.content_finding is ContentFinding.UNAVAILABLE:
+            return decision(Outcome.DENY, Reason.CONTENT_CHECK_UNAVAILABLE)
+        return decision(Outcome(attributes.content_finding), Reason.CONTENT_CLASSIFICATION)
 
     if attributes.classifier is not None and operation is not Operation.END_SESSION:
         try:

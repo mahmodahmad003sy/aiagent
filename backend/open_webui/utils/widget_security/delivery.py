@@ -3,15 +3,17 @@
 import html
 from html.parser import HTMLParser
 import re
+from time import perf_counter
 import unicodedata
 from urllib.parse import urlsplit
 
 import markdown
 
 from open_webui.utils.widget_security.credentials import contains_likely_secret, requests_chat_credentials
+from open_webui.utils.widget_security.classification import assess_prose, visitor_notice
 from open_webui.utils.widget_security.http import authorize, decide
 from open_webui.utils.widget_security.pipeline import Attributes, Destination
-from open_webui.utils.widget_security.policy import Operation, Outcome
+from open_webui.utils.widget_security.policy import ContentFinding, Operation, Outcome
 
 WIDGET_ERROR_MESSAGE = 'The assistant could not respond. Please try again.'
 BLOCKED_REPLY = 'The assistant could not share this response. Please ask another question.'
@@ -80,11 +82,19 @@ def approve_input(context, text, *, private_tools=False):
     return text
 
 
-def approved_answer(context, text, urls=()):
+async def approved_answer(context, text, urls=(), *, previous_scope=None):
+    started = perf_counter()
     approved = answer_is_approved(text, urls)
+    finding = None
+    if approved and context is not None:
+        finding = (await assess_prose(context, text, previous=previous_scope, visitor=False)).finding
     for operation, destination in ((Operation.STORE, Destination.WIDGET), (Operation.RELEASE, Destination.VISITOR)):
-        decision = decide(context, operation, context.widget_id, destination, Attributes(content_approved=approved))
+        decision = decide(context, operation, context.widget_id if context else '', destination,
+                          Attributes(content_approved=approved, content_finding=finding),
+                          started=started if operation is Operation.STORE else None)
         if decision.outcome is not Outcome.ALLOW:
+            if finding is ContentFinding.UNAVAILABLE:
+                return visitor_notice(finding, text)
             return BLOCKED_REPLY
     return text
 

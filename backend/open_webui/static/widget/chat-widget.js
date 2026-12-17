@@ -574,6 +574,13 @@
 			})
 		})
 			.then(function (response) {
+				if (response.status === 403 || response.status === 503) {
+					return response.json().then(function (data) {
+						var notice = data.detail && data.detail.widget_notice;
+						if (typeof notice !== 'string' || notice.length > 200) throw new Error('Widget request was rejected');
+						setMessageText(assistant, notice);
+					});
+				}
 				if (response.status === 422) {
 					setMessageText(assistant, 'Keep passwords and verification codes in the private sign-in form, if available.');
 					return;

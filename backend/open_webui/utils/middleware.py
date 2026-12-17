@@ -678,6 +678,12 @@ async def apply_source_context_to_messages(
     from open_webui.utils.widget_security.budgets import check_external_context
 
     check_external_context(request, context)
+    if completion_context(request) is not None:
+        set_last_user_message_content(
+            JSONCodec.dumps({'question': user_message, 'evidence': context}, ensure_ascii=False),
+            messages,
+        )
+        return messages
     if RAG_SYSTEM_CONTEXT:
         return add_or_update_system_message(
             await rag_template(await Config.get('rag.template'), context, user_message),
@@ -947,6 +953,18 @@ async def process_tool_result(
         else:
             tool_result = str(tool_result)
 
+    if widget_context := completion_context(request):
+        from open_webui.utils.widget_security.classification import evidence_decision
+        from open_webui.utils.widget_security.policy import Outcome
+
+        if tool_result:
+            decision = await evidence_decision(
+                widget_context, Operation.SEND_MODEL, Destination.PROVIDER, tool_function_name, tool_result,
+            )
+            if decision.outcome is not Outcome.ALLOW:
+                tool_result = 'The widget could not use this tool result.'
+        # Model-bound widget results use checked text. Reviewed apps have their own delivery path.
+        return tool_result, [], []
     return tool_result, tool_result_files, tool_result_embeds
 
 
@@ -1216,7 +1234,7 @@ async def chat_completion_tools_handler(
                             'metadata': [
                                 {
                                     'source': (f'{tool_name}'),
-                                    'parameters': tool_function_params,
+                                    **({'parameters': tool_function_params} if completion_context(request) is None else {}),
                                 }
                             ],
                             'tool_result': True,
@@ -2966,18 +2984,44 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     file_context_enabled = (model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('file_context', True)
 
     if file_context_enabled:
+        file_sources = []
         try:
             form_data, flags = await chat_completion_files_handler(request, form_data, extra_params, user)
             file_sources = flags.get('sources', [])
-            sources.extend(file_sources)
-            if widget_context is not None:
-                from open_webui.utils.widget_stream import get_widget_turn
-
-                if turn := get_widget_turn(metadata.get('message_id')):
-                    for source in file_sources:
-                        turn.add_source(source)
         except Exception as e:
             log.exception(e)
+        if widget_context is not None and file_sources:
+            from open_webui.utils.widget_security.classification import EVIDENCE_UNAVAILABLE, evidence_decision
+            from open_webui.utils.widget_security.pipeline import Reason
+            from open_webui.utils.widget_security.policy import Outcome
+            from open_webui.utils.widget_stream import get_widget_turn
+
+            # Validate the total before spending per-source classifier work.
+            get_source_context(file_sources)
+            checked_sources = []
+            for source in file_sources:
+                citation_keys = ('source_url', 'url', 'source', 'source_name', 'name')
+                citation_fields = []
+                for entry in [source.get('source'), *(source.get('metadata') or [])]:
+                    if not isinstance(entry, dict):
+                        continue
+                    for record in (entry, entry.get('data')):
+                        if isinstance(record, dict):
+                            citation_fields.append({key: record[key] for key in citation_keys
+                                                    if isinstance(record.get(key), str)})
+                decision = await evidence_decision(
+                    widget_context, Operation.SEND_MODEL, Destination.PROVIDER, widget_context.widget_id,
+                    get_source_context([source]).strip(), JSONCodec.dumps(citation_fields, ensure_ascii=False),
+                )
+                if decision.reason is Reason.CONTENT_CHECK_UNAVAILABLE:
+                    raise HTTPException(503, EVIDENCE_UNAVAILABLE)
+                if decision.outcome is Outcome.ALLOW:
+                    checked_sources.append(source)
+            file_sources = checked_sources
+            if turn := get_widget_turn(metadata.get('message_id')):
+                for source in file_sources:
+                    turn.add_source(source)
+        sources.extend(file_sources)
 
     # The tool loop restores these prompts before rebuilding file and tool source context.
     system_message = get_system_message(form_data['messages'])
@@ -5823,7 +5867,8 @@ async def streaming_chat_response_handler(response, ctx):
                         )
 
                         # Extract citation sources from tool results
-                        if citations_enabled and tool_function_name in CITATION_TOOL_NAMES and tool_result:
+                        if (citations_enabled and tool_function_name in CITATION_TOOL_NAMES and tool_result
+                                and completion_context(request) is None):
                             try:
                                 citation_sources = get_citation_source_from_tool_result(
                                     tool_name=tool_function_name,
