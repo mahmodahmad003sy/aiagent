@@ -597,6 +597,10 @@ async def run_fixture(stage08_only=False):
             check.assertEqual(signed_in.status_code, 200, signed_in.text if signed_in.status_code != 200 else '')
             check.assertEqual(signed_in.json()['id'], account.id)
 
+        from release_fixture import check_release
+
+        await check_release(check, main.app, first, request, widget, post, resume, model_calls)
+
         # Exercise the real provider adapters with offline responses at the wire boundary.
         from types import SimpleNamespace
 
@@ -633,6 +637,10 @@ async def run_fixture(stage08_only=False):
     from owner_controls_fixture import check_stage09
 
     await check_stage09(check, first, second, request, widget, evidence_widget)
+    from release_fixture import check_held_after_rollback, check_two_job_workers
+
+    await check_held_after_rollback(check, first, request, evidence_widget)
+    await check_two_job_workers(check, evidence_widget)
     await async_engine.dispose()
 
 
