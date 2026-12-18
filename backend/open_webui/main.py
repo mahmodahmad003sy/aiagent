@@ -550,10 +550,13 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             log.warning(f'License data retrieval failed during startup: {e}')
 
-    app.state.startup_complete = True
-    await publish_event(app, EVENTS.SYSTEM_STARTUP_COMPLETED, source='system')
+    from open_webui.utils.widget_security.detector_service import configure_widget_detectors
 
-    yield
+    async with configure_widget_detectors():
+        app.state.startup_complete = True
+        await publish_event(app, EVENTS.SYSTEM_STARTUP_COMPLETED, source='system')
+
+        yield
 
     await publish_event(app, EVENTS.SYSTEM_SHUTDOWN_STARTED, source='system')
     await app_connections.close()

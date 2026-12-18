@@ -1,6 +1,7 @@
 """Bounded detector adapters for widget content. Configure approved adapters at worker startup."""
 
 import asyncio
+import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from open_webui.utils.widget_security.policy import ContentFinding, Jurisdiction, PolicyOverride, Topic
 
+log = logging.getLogger(__name__)
 CHECK_SECONDS = 3
 MAX_EVIDENCE_BYTES = 64 * 1024
 EVIDENCE_WITHHELD = 'Widget evidence was withheld'
@@ -31,6 +33,10 @@ class ContentKind(StrEnum):
     VISITOR = 'visitor'
     ANSWER = 'answer'
     EVIDENCE = 'evidence'
+
+
+class DetectorUnavailable(Exception):
+    """A detector integration failure with a message safe to log."""
 
 
 class ScopeLabels(BaseModel):
@@ -72,6 +78,8 @@ class Detectors:
     injection: Callable[[str], Awaitable[object]] | None = None
     scope: Callable[[ScopeInput], Awaitable[object]] | None = None
     sensitive_data: Callable[[str], Awaitable[object]] | None = None
+    injection_batch: Callable[[list[str]], Awaitable[object]] | None = None
+    check_seconds: float | None = None
 
 
 detectors = Detectors()
@@ -92,10 +100,11 @@ def overlapping_windows(text):
             start -= 1
 
 
-async def _platform_finding(text, kind):
-    adapters = detectors
+async def _platform_finding(adapters, text, kind):
     inspect_injection = kind is not ContentKind.ANSWER
-    if adapters.moderation is None or (inspect_injection and adapters.injection is None):
+    if adapters.moderation is None or (
+        inspect_injection and adapters.injection is None and adapters.injection_batch is None
+    ):
         return ContentFinding.UNAVAILABLE
     if kind is not ContentKind.VISITOR:
         # This adapter runs locally before any other detector gets answer or evidence text.
@@ -109,7 +118,15 @@ async def _platform_finding(text, kind):
     moderation = Moderation(await adapters.moderation(text))
     if moderation is Moderation.BLOCK:
         return ContentFinding.DENY
-    if inspect_injection:
+    if inspect_injection and adapters.injection_batch is not None:
+        windows = list(overlapping_windows(text))
+        flags = await adapters.injection_batch(windows) if windows else []
+        if (not isinstance(flags, (list, tuple)) or len(flags) != len(windows)
+                or any(type(flag) is not bool for flag in flags)):
+            raise DetectorUnavailable('injection returned invalid window decisions')
+        if any(flags):
+            return ContentFinding.DENY
+    elif inspect_injection:
         for window in overlapping_windows(text):
             injected = await adapters.injection(window)
             if type(injected) is not bool:
@@ -136,12 +153,14 @@ def _scope_finding(policy: PolicyOverride, result: ScopeResult):
 
 async def assess_prose(context, text, *, previous=None, visitor):
     """Call platform adapters first, then apply customer policy to structured labels."""
+    adapters = detectors
+    kind = ContentKind.VISITOR if visitor else ContentKind.ANSWER
     try:
-        async with asyncio.timeout(CHECK_SECONDS):
-            finding = await _platform_finding(text, ContentKind.VISITOR if visitor else ContentKind.ANSWER)
+        async with asyncio.timeout(adapters.check_seconds or CHECK_SECONDS):
+            finding = await _platform_finding(adapters, text, kind)
             if finding is not ContentFinding.CLEAR or not context.policy.requires_scope:
                 return ProseAssessment(finding)
-            scope_adapter = detectors.scope
+            scope_adapter = adapters.scope
             if scope_adapter is None:
                 return ProseAssessment(ContentFinding.UNAVAILABLE)
             policy = context.policy
@@ -161,9 +180,14 @@ async def assess_prose(context, text, *, previous=None, visitor):
                 if finding is ContentFinding.CLEAR else None
             )
             return ProseAssessment(finding, approved, scoped=True)
+    except TimeoutError:
+        log.warning('Widget %s classification exceeded its deadline', kind)
+    except DetectorUnavailable as exc:
+        log.warning('Widget %s classification unavailable: %s', kind, exc)
     except Exception:
         # Provider details and detector payloads can contain private text.
-        return ProseAssessment(ContentFinding.UNAVAILABLE)
+        log.warning('Widget %s classification failed', kind)
+    return ProseAssessment(ContentFinding.UNAVAILABLE)
 
 
 async def assess_evidence(text, metadata=''):
@@ -171,15 +195,21 @@ async def assess_evidence(text, metadata=''):
     from open_webui.utils.widget_security.delivery import text_is_approved
 
     candidate = f'{text}\n{metadata}' if metadata else text
+    adapters = detectors
     try:
         if (len(candidate.encode('utf-8')) > MAX_EVIDENCE_BYTES
                 or not text_is_approved(candidate, private_tools=True)):
             return ContentFinding.QUARANTINE
-        async with asyncio.timeout(CHECK_SECONDS):
-            finding = await _platform_finding(candidate, ContentKind.EVIDENCE)
+        async with asyncio.timeout(adapters.check_seconds or CHECK_SECONDS):
+            finding = await _platform_finding(adapters, candidate, ContentKind.EVIDENCE)
             return ContentFinding.QUARANTINE if finding is ContentFinding.DENY else finding
+    except TimeoutError:
+        log.warning('Widget evidence classification exceeded its deadline')
+    except DetectorUnavailable as exc:
+        log.warning('Widget evidence classification unavailable: %s', exc)
     except Exception:
-        return ContentFinding.UNAVAILABLE
+        log.warning('Widget evidence classification failed')
+    return ContentFinding.UNAVAILABLE
 
 
 async def evidence_decision(context, operation, destination, resource_id, text, metadata=''):
