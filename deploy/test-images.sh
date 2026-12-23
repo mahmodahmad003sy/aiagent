@@ -21,6 +21,10 @@ for image in "$app" "$browser"; do
         done'
 done
 
+# Without a mount the app must still have a place for its database.
+docker run --pull=never --rm --network none --entrypoint sh "$app" -ec 'test -w "$DATA_DIR"' ||
+    { echo 'The app image has no writable data folder' >&2; exit 1; }
+
 server=
 web=
 cleanup() {

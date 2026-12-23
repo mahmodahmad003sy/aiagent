@@ -66,4 +66,5 @@ RUN --mount=from=browsers,source=/ms-playwright,target=/browser-dist \
         /browser-dist/ffmpeg-* "$PLAYWRIGHT_BROWSERS_PATH/"
 COPY --from=embeddings /app/backend/data/cache/embedding/models/models--BAAI--bge-m3/ \
     /app/backend/data/cache/embedding/models/models--BAAI--bge-m3/
+RUN mkdir -p "$DATA_DIR"
 ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
