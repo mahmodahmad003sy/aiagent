@@ -1,0 +1,6 @@
+FROM mcr.microsoft.com/playwright:v1.60.0-noble@sha256:9bd26ad900bb5e0f4dee75839e957a89ae89c2b7ab1e76050e559790e946b948
+
+WORKDIR /opt/playwright
+RUN npm install --no-audit --no-fund --ignore-scripts --no-save playwright@1.60.0
+EXPOSE 3000
+CMD ["/opt/playwright/node_modules/.bin/playwright", "run-server", "--port", "3000", "--host", "0.0.0.0"]
