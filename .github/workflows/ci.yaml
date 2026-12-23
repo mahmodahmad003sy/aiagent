@@ -1,5 +1,5 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# CI — lint, all tests and the frontend build
+# CI — lint, all tests, the frontend build and, when they are affected, the images
 # Runs on every PR and on pushes to the shared branches. Publishes nothing.
 # test/test_ci.py checks the rules this folder must follow.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -101,3 +101,61 @@ jobs:
         run: npm run build
         env:
           NODE_OPTIONS: --max-old-space-size=6144
+
+  # ── Does this change affect the images? ──────────────────────────────────
+  changes:
+    name: Detect image changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      images: ${{ steps.filter.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the comparison needs the history
+
+      # A PR is compared from its merge base, a push from the previous tip of the branch.
+      # A manual run and any git error (new branch, missing commit) build the images.
+      - name: Compare with the previous state
+        id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          range="$BASE..$HEAD"
+          if [[ $EVENT == pull_request ]]; then range="$BASE...$HEAD"; fi
+          images=true
+          if [[ -n $BASE ]] && git diff --quiet "$range" -- \
+            deploy Dockerfile .dockerignore 'backend/requirements*.txt' backend/start.sh \
+            package.json package-lock.json test/test_images.py .github/workflows/ci.yaml; then
+            images=false
+          fi
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+          echo "Image check needed: $images"
+
+  # ── Both images on amd64, started without internet access ────────────────
+  images:
+    name: Images
+    needs: changes
+    if: needs.changes.outputs.images == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The images need about 15 GB. These preinstalled tools are not used here.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
+      - name: Build both images
+        run: bash deploy/build-images.sh
+
+      - name: Test both images without internet access
+        run: bash deploy/test-images.sh
