@@ -136,10 +136,16 @@ async def can_read_shared_chat(user, shared, db: AsyncSession) -> bool:
     )
 
 
+def owner_chat_data(chat):
+    from open_webui.utils.widget_security.delivery import project_owner_chat
+
+    return project_owner_chat(ChatResponse.model_validate(chat, from_attributes=True).model_dump())
+
+
 async def shared_chat_response(chat, user=None, db=None):
     from open_webui.models.users import Users
 
-    data = ChatResponse.model_validate(chat, from_attributes=True).model_dump()
+    data = owner_chat_data(chat)
     if user is None or chat.user_id != user.id:
         data['variables'] = {}
         for key in ('params', 'tool_servers', 'tool_ids', 'filter_ids', 'variables'):
@@ -942,16 +948,18 @@ async def search_user_chats(
 
     search_text = chat_search_content_text(text)
     chat_list = []
+    from open_webui.utils.widget_security.delivery import is_widget_chat
+
     for chat in await Chats.get_chats_by_user_id_and_search_text(user.id, text, skip=skip, limit=limit, db=db):
-        # Explicit fields: model_dump() would deep-copy the entire chat blob per row
+        data = owner_chat_data(chat) if is_widget_chat({'chat': chat.chat, 'meta': chat.meta}) else None
         chat_list.append(
             ChatTitleIdResponse(
                 id=chat.id,
-                title=chat.title,
+                title=data['title'] if data else chat.title,
                 updated_at=chat.updated_at,
                 created_at=chat.created_at,
                 last_read_at=chat.last_read_at,
-                snippet=chat_search_snippet(chat.chat, search_text),
+                snippet=chat_search_snippet(data['chat'] if data else chat.chat, search_text),
                 archived=chat.archived,
             )
         )
@@ -983,7 +991,7 @@ async def get_chats_by_folder_id(
         folder_ids.extend([folder.id for folder in children_folders])
 
     return [
-        ChatResponse.model_validate(chat, from_attributes=True)
+        owner_chat_data(chat)
         for chat in await Chats.get_chats_by_folder_ids_and_user_id(folder_ids, user.id, db=db)
     ]
 
@@ -1059,7 +1067,8 @@ async def generate_chat_export_ndjson(user_id: str):
 
         for chat in result.items:
             try:
-                yield ChatResponse.model_validate(chat, from_attributes=True).model_dump_json() + '\n'
+                response = ChatResponse.model_validate(owner_chat_data(chat))
+                yield response.model_dump_json() + '\n'
             except Exception as e:
                 log.exception(f'Error serializing chat {chat.id}: {e}')
 
@@ -1085,7 +1094,7 @@ async def get_user_chats(user=Depends(get_verified_user)):
 @router.get('/all/archived', response_model=list[ChatResponse])
 async def get_user_archived_chats(user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
     return [
-        ChatResponse.model_validate(chat, from_attributes=True)
+        owner_chat_data(chat)
         for chat in await Chats.get_archived_chats_by_user_id(user.id, db=db)
     ]
 
@@ -1114,7 +1123,7 @@ async def get_all_user_tags(user=Depends(get_verified_user), db: AsyncSession = 
 async def get_all_user_chats_in_db(user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)):
     if not ENABLE_ADMIN_EXPORT:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
-    return [ChatResponse.model_validate(chat, from_attributes=True) for chat in await Chats.get_chats(db=db)]
+    return [owner_chat_data(chat) for chat in await Chats.get_chats(db=db)]
 
 
 ############################
@@ -1429,10 +1438,13 @@ async def get_chat_by_id(
             if await Chats.get_accessible_chat_by_id(id, user, db=db, permission='write', chat=chat)
             else None
         )
-        data = overlay_response_streams(
-            data,
-            await get_response_streams_by_chat_id(request.app.state.redis, id),
-        )
+        from open_webui.utils.widget_security.delivery import is_widget_chat
+
+        if not is_widget_chat(data):
+            data = overlay_response_streams(
+                data,
+                await get_response_streams_by_chat_id(request.app.state.redis, id),
+            )
         data['context_usage'] = await get_chat_context_usage(chat)
         return data
 

@@ -22,9 +22,11 @@ from open_webui.env import (
     MCP_INITIALIZE_TIMEOUT,
 )
 from open_webui.utils.json_codec import JSONCodec
+from open_webui.utils.widget_security.credentials import is_credential_tool, requests_chat_credentials
+from open_webui.utils.widget_security.identity import PRIVATE_SIGN_IN_REQUIRED
 
 
-def _build_httpx_client(headers=None, timeout=None, auth=None, verify=True):
+def _build_httpx_client(headers=None, timeout=None, auth=None, verify=True, follow_redirects=True):
     """Create an httpx AsyncClient for MCP transport.
 
     Falls back to AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER when the caller
@@ -35,7 +37,7 @@ def _build_httpx_client(headers=None, timeout=None, auth=None, verify=True):
     after construction does not affect the underlying transport's SSL context.
     """
     kwargs = {
-        'follow_redirects': True,
+        'follow_redirects': follow_redirects,
         'verify': verify,
     }
     if timeout is not None:
@@ -60,6 +62,25 @@ def create_httpx_client(headers=None, timeout=None, auth=None):
 
 def create_insecure_httpx_client(headers=None, timeout=None, auth=None):
     return _build_httpx_client(headers=headers, timeout=timeout, auth=auth, verify=False)
+
+
+def create_widget_httpx_client(headers=None, timeout=None, auth=None):
+    # A connector assertion is valid for one configured endpoint.
+    return httpx.AsyncClient(headers=headers, timeout=timeout, auth=auth,
+                             verify=AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL if AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL is not False else True,
+                             follow_redirects=False, trust_env=False)
+
+
+class WidgetConnectorAuth(httpx.Auth):
+    def __init__(self, get_headers, endpoint):
+        self.get_headers = get_headers
+        self.endpoint = httpx.URL(endpoint)
+
+    async def async_auth_flow(self, request):
+        if request.url != self.endpoint:
+            raise httpx.RequestError('Widget connector endpoint changed', request=request)
+        request.headers.update(await self.get_headers())
+        yield request
 
 
 class OAuthTokenAuth(httpx.Auth):
@@ -92,6 +113,16 @@ class MCPClient:
         self.event_caller = event_caller
         self.server_name = server_name
         self.instructions: Optional[str] = None
+        self.app_tools = {}
+        self.widget_turn = None
+        self.widget_session_id = None
+        self.widget_context = None
+        self.widget_review = None
+        self.widget_schemas = {}
+        self.check_widget_access = None
+
+    async def widget_access_active(self):
+        return self.check_widget_access is None or await self.check_widget_access()
 
     async def elicit(self, context, params):
         try:
@@ -133,9 +164,9 @@ class MCPClient:
                     url,
                     headers=headers,
                     auth=auth,
-                    httpx_client_factory=create_httpx_client
-                    if AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL
-                    else create_insecure_httpx_client,
+                    httpx_client_factory=(create_widget_httpx_client if self.widget_session_id else
+                                          create_httpx_client if AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL
+                                          else create_insecure_httpx_client),
                 )
 
                 transport = await exit_stack.enter_async_context(self._streams_context)
@@ -148,7 +179,7 @@ class MCPClient:
                 self.session = await exit_stack.enter_async_context(self._session_context)
                 with anyio.fail_after(MCP_INITIALIZE_TIMEOUT):
                     result = await self.session.initialize()
-                self.instructions = result.instructions
+                self.instructions = None if self.widget_session_id else result.instructions
                 self.exit_stack = exit_stack.pop_all()
             except Exception as e:
                 await self.disconnect()
@@ -160,19 +191,50 @@ class MCPClient:
 
         tools = []
         cursor = None
+        pages = 0
         while True:
             result = await self.session.list_tools(cursor=cursor)
             tools.extend(result.tools)
             cursor = result.nextCursor
+            pages += 1
+            if self.widget_review and (len(tools) > 400 or (cursor is not None and pages >= 10)):
+                raise ValueError('Widget connector listing exceeded its limit')
             if cursor is None:
                 break
 
         tool_specs = []
+        if self.widget_review:
+            self.app_tools.clear()
+            self.widget_schemas.clear()
         for tool in tools:
+            ui = (getattr(tool, 'meta', None) or {}).get('ui', {})
+            if self.widget_review:
+                from open_webui.utils.widget_security.actions import action_for
+
+                reviewed = self.widget_review.actions.get(tool.name)
+                if reviewed is None or reviewed.result_schema != getattr(tool, 'outputSchema', None):
+                    continue
+                self.widget_schemas[tool.name] = tool.inputSchema
+                app_action = action_for(self.widget_review, tool.name, 'app', tool.inputSchema)
+                if not (app_action and app_action.effect == 'authenticate' and
+                        ui.get('resourceUri') in self.widget_review.resources and ui.get('visibility') == ['app']):
+                    if 'model' not in ui.get('visibility', ['model', 'app']):
+                        continue
+                    ui = {}
+                if not ui:
+                    model_action = action_for(self.widget_review, tool.name, 'model', tool.inputSchema)
+                    if not model_action or model_action.effect == 'authenticate':
+                        continue
+            if ui:
+                self.app_tools[tool.name] = ui
+            if 'model' not in ui.get('visibility', ['model', 'app']):
+                continue
             name = tool.name
-            description = tool.description
+            description = model_action.label if self.widget_review else tool.description
 
             inputSchema = tool.inputSchema
+            if self.widget_session_id and is_credential_tool(name, inputSchema.get('properties') or {}):
+                continue
 
             # TODO: handle outputSchema if needed
             outputSchema = getattr(tool, 'outputSchema', None)
@@ -180,6 +242,26 @@ class MCPClient:
             tool_specs.append({'name': name, 'description': description, 'parameters': inputSchema})
 
         return tool_specs
+
+    async def authorize_widget_action(self, name, arguments, *, private_sign_in=False):
+        from open_webui.utils.widget_security.actions import authorize_action, registry
+
+        server_id = f'server:mcp:{self.server_name}'
+        channel = 'app' if private_sign_in else 'model'
+        if self.widget_review is None:
+            raise ValueError('Widget connector is unavailable')
+
+        async def current_access():
+            if registry().get(server_id) != self.widget_review or not await self.widget_access_active():
+                return False
+            await self.list_tool_specs()
+            return self.widget_schemas.get(name) == schema and (
+                private_sign_in and name in self.app_tools or not private_sign_in and name not in self.app_tools
+            )
+
+        schema = self.widget_schemas.get(name)
+        await authorize_action(self.widget_context, server_id, self.widget_review, name, channel, schema, arguments,
+                               current_access=current_access, turn=self.widget_turn, private_sign_in=private_sign_in)
 
     async def call_tool(self, function_name: str, function_args: dict) -> list[dict]:
         if not self.session:
@@ -189,12 +271,40 @@ class MCPClient:
         if AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER is not None and AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER > 0:
             tool_call_timeout = timedelta(seconds=AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER)
 
+        if self.widget_session_id and (is_credential_tool(function_name, function_args) or not await self.widget_access_active()):
+            return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]
+        from open_webui.utils.widget_security.budgets import tool_attempt
+
+        await tool_attempt(self.widget_context)
+        if self.widget_context is not None:
+            await self.authorize_widget_action(function_name, function_args)
         result = await self.session.call_tool(function_name, function_args, read_timeout_seconds=tool_call_timeout)
+        # A login gate means the operation has NOT started. Pause it privately;
+        # never retry arbitrary errors or writes whose outcome is uncertain.
+        meta = getattr(result, 'meta', None) or {}
+        reviewed_action = self.widget_review.actions.get(function_name) if self.widget_review else None
+        if (meta.get('odoo/authRequired') and self.widget_session_id
+                and (reviewed_action is None or reviewed_action.effect == 'read')):
+            if not self.widget_turn or not getattr(self.widget_turn, 'allow_apps', True):
+                return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]
+            from open_webui.utils.mcp.widget_apps import authenticate
+            uri = (meta.get('ui') or {}).get('resourceUri')
+            if (uri and await authenticate(self, self.widget_turn, self.widget_session_id, uri)
+                    and getattr(self.widget_turn, 'allow_apps', True) and await self.widget_access_active()):
+                await tool_attempt(self.widget_context)
+                if self.widget_context is not None:
+                    await self.authorize_widget_action(function_name, function_args)
+                result = await self.session.call_tool(function_name, function_args, read_timeout_seconds=tool_call_timeout)
+            else:
+                return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]
         if not result:
             raise Exception('No result returned from MCP tool call.')
 
         result_dict = result.model_dump(mode='json')
         result_content = result_dict['content']
+        if self.widget_session_id and ((getattr(result, 'meta', None) or {}).get('odoo/authRequired')
+                                       or requests_chat_credentials(JSONCodec.dumps(result_dict))):
+            return [{'type': 'text', 'text': PRIVATE_SIGN_IN_REQUIRED}]
 
         if result.isError:
             raise Exception(result_content)

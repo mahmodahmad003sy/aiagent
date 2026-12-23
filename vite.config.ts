@@ -1,5 +1,5 @@
 import { sveltekit } from '@sveltejs/kit/vite';
-import { defineConfig } from 'vite';
+import { defineConfig, searchForWorkspaceRoot } from 'vite';
 import { resolveBuildInfo } from './scripts/build-info.js';
 
 import { viteStaticCopy } from 'vite-plugin-static-copy';
@@ -36,10 +36,15 @@ export default defineConfig({
 		sourcemap: true
 	},
 	server: {
+		fs: {
+			allow: [searchForWorkspaceRoot(process.cwd())]
+		},
 		proxy: {
+			'/preview': { target: backendTarget, changeOrigin: false },
+			'/static/widget': { target: backendTarget, changeOrigin: false },
 			'/api': {
 				target: backendTarget,
-				changeOrigin: true,
+				changeOrigin: false,
 				ws: true
 			},
 			'/ollama': {

@@ -130,27 +130,13 @@
 						/>
 					{/each}
 				</div>
-			</section>
 
-			<div class="mt-6">
-				<div
-					class="space-y-3 border-t border-gray-100/50 pt-4 text-[0.6875rem] leading-relaxed text-gray-400 dark:border-white/[0.04] dark:text-gray-600"
-				>
-					<p>
-						{$i18n.t(
-							'Connections managed through the Admin Panel are recommended for everyday use. Direct connections provide convenient access to your own endpoints, but rely on your browser session to keep requests running, making them better suited to testing and temporary use.'
-						)}
-					</p>
-					<p>
-						<!-- LICENSE covers this Open WebUI wordmark.
-						Do not alter, remove, obscure, or replace it except as LICENSE permits:
-						https://docs.openwebui.com/license. -->
-						{$i18n.t(
-							'CORS must be properly configured by the provider to allow requests from Open WebUI.'
-						)}
-					</p>
+				<div class="text-[0.6875rem] text-gray-400 dark:text-gray-600">
+					{$i18n.t(
+						'CORS must be properly configured by the provider to allow requests from {{APP_NAME}}.'
+					)}
 				</div>
-			</div>
+			</section>
 		{:else}
 			<div class="flex h-full justify-center">
 				<div class="my-auto">

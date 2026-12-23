@@ -87,6 +87,9 @@ from open_webui.utils.access_control.files import get_owner_accessible_folder_fi
 from open_webui.utils.access_control.folders import has_folder_access
 from open_webui.utils.ask_user import stage_ask_user_tool_calls
 from open_webui.utils.chat import generate_chat_completion
+from open_webui.utils.widget_security.http import authorize, authorize_tool, completion_context
+from open_webui.utils.widget_security.pipeline import Destination
+from open_webui.utils.widget_security.policy import Operation
 from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.code_interpreter import execute_code_jupyter
 from open_webui.utils.context_compaction import compact_messages_for_request
@@ -613,6 +616,9 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
     """
     Build <source> tag context string from citation sources.
     """
+    from open_webui.utils.widget_security.budgets import BudgetExceeded, active_scope
+
+    widget_request = active_scope.get() is not None
     context_string = ''
     if source_ids is None:
         source_ids = {}
@@ -624,7 +630,9 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
             src_name = source.get('source', {}).get('name')
             src_type = source.get('source', {}).get('type')
             src_rid = source.get('source', {}).get('id') if src_type != 'text' else None
-            body = doc if include_content else ''
+            body = str(doc) if include_content else ''
+            if widget_request and len(body) + len(context_string) > 3_000:
+                raise BudgetExceeded()
             extra_attrs = ''
             for key, value in filter_source_metadata(meta).items():
                 if key in ('id', 'name', 'resource-type', 'resource-id'):
@@ -638,6 +646,8 @@ def get_source_context(sources: list, source_ids: dict = None, include_content: 
                 + extra_attrs
                 + f'>{body}</source>\n'
             )
+            if widget_request and len(context_string) > 3_000:
+                raise BudgetExceeded()
     return context_string
 
 
@@ -665,6 +675,15 @@ async def apply_source_context_to_messages(
     if not context:
         return messages
 
+    from open_webui.utils.widget_security.budgets import check_external_context
+
+    check_external_context(request, context)
+    if completion_context(request) is not None:
+        set_last_user_message_content(
+            JSONCodec.dumps({'question': user_message, 'evidence': context}, ensure_ascii=False),
+            messages,
+        )
+        return messages
     if RAG_SYSTEM_CONTEXT:
         return add_or_update_system_message(
             await rag_template(await Config.get('rag.template'), context, user_message),
@@ -934,6 +953,29 @@ async def process_tool_result(
         else:
             tool_result = str(tool_result)
 
+    if widget_context := completion_context(request):
+        from open_webui.utils.widget_security.classification import evidence_decision
+        from open_webui.utils.widget_security.delivery import app_data_is_approved
+        from open_webui.utils.widget_security.pipeline import Attributes
+        from open_webui.utils.widget_security.http import decide
+        from open_webui.utils.widget_security.policy import ContentFinding, Outcome
+
+        if tool_result:
+            try:
+                structured = JSONCodec.loads(tool_result) if len(tool_result) <= 64 * 1024 else tool_result
+            except (ValueError, RecursionError):
+                structured = tool_result
+            if app_data_is_approved(structured, model_bound=True):
+                decision = await evidence_decision(
+                    widget_context, Operation.SEND_MODEL, Destination.PROVIDER, tool_function_name, tool_result,
+                )
+            else:
+                decision = decide(widget_context, Operation.SEND_MODEL, tool_function_name, Destination.PROVIDER,
+                                  Attributes(content_finding=ContentFinding.QUARANTINE))
+            if decision.outcome is not Outcome.ALLOW:
+                tool_result = 'The widget could not use this tool result.'
+        # Model-bound widget results use checked text. Reviewed apps have their own delivery path.
+        return tool_result, [], []
     return tool_result, tool_result_files, tool_result_embeds
 
 
@@ -1114,8 +1156,15 @@ async def chat_completion_tools_handler(
 
                     spec = tool.get('spec', {})
                     allowed_params = spec.get('parameters', {}).get('properties', {}).keys()
+                    if completion_context(request) is not None and set(tool_function_params) - allowed_params:
+                        raise HTTPException(403, 'Widget tool arguments are unavailable')
                     tool_function_params = {k: v for k, v in tool_function_params.items() if k in allowed_params}
 
+                    authorize_tool(request, tool, tool_function_name)
+                    if tool_type != 'mcp':
+                        from open_webui.utils.widget_security.budgets import tool_attempt
+
+                        await tool_attempt(completion_context(request))
                     if tool.get('direct', False):
                         tool_result = await event_caller(
                             {
@@ -1196,7 +1245,7 @@ async def chat_completion_tools_handler(
                             'metadata': [
                                 {
                                     'source': (f'{tool_name}'),
-                                    'parameters': tool_function_params,
+                                    **({'parameters': tool_function_params} if completion_context(request) is None else {}),
                                 }
                             ],
                             'tool_result': True,
@@ -1709,6 +1758,16 @@ async def chat_completion_files_handler(
 
     files = [item for item in (body.get('metadata', {}).get('files', None) or []) if item.get('type') != 'filesystem']
     if files:
+        context = completion_context(request)
+        if context is not None:
+            from open_webui.utils.widget_evidence import active_evidence
+
+            for item in files:
+                collection_id = item.get('id') if item.get('type') == 'collection' else None
+                authorize(context, Operation.READ_RESOURCE,
+                          collection_id if collection_id == context.knowledge_id else '', Destination.KNOWLEDGE)
+            if not await active_evidence(context):
+                return body, {'sources': []}
         # Check if all files are in full context mode
         all_full_context = all(item.get('context') == 'full' for item in files)
 
@@ -1778,20 +1837,25 @@ async def chat_completion_files_handler(
                 k=rag_config.get('rag.top_k'),
                 reranking_function=(
                     (lambda query, documents: request.app.state.RERANKING_FUNCTION(query, documents, user=user))
-                    if request.app.state.RERANKING_FUNCTION
+                    if context is None and request.app.state.RERANKING_FUNCTION
                     else None
                 ),
                 k_reranker=rag_config.get('rag.top_k_reranker'),
                 r=rag_config.get('rag.relevance_threshold'),
                 hybrid_bm25_weight=rag_config.get('rag.hybrid_bm25_weight'),
-                hybrid_search=rag_config.get('rag.enable_hybrid_search'),
-                full_context=all_full_context or rag_config.get('rag.full_context'),
+                hybrid_search=context is None and rag_config.get('rag.enable_hybrid_search'),
+                full_context=context is None and (all_full_context or rag_config.get('rag.full_context')),
                 user=user,
             )
         except Exception as e:
             log.exception(e)
 
-        log.debug('rag_contexts:sources: %s', sources)
+        if context is not None:
+            from open_webui.utils.widget_evidence import filter_widget_sources
+
+            sources = filter_widget_sources(sources, await active_evidence(context))
+        else:
+            log.debug('rag_contexts:sources: %s', sources)
 
         unique_ids = set()
         for source in sources or []:
@@ -2073,11 +2137,12 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     pending_assistant_message = None
     chat = await Chats.get_chat_by_id(chat_id) if is_saved_chat_id(chat_id) else None
     is_note_chat = bool(chat and (chat.meta or {}).get('internal') is True and (chat.meta or {}).get('type') == 'note')
-    use_builtin_tools = is_note_chat or (
+    widget_context = completion_context(request)
+    use_builtin_tools = widget_context is None and (is_note_chat or (
         bool(metadata.get('session_id'))
         and metadata.get('params', {}).get('function_calling') != 'legacy'
         and (model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('builtin_tools', True)
-    )
+    ))
     metadata['include_file_context'] = bool(
         chat and chat.user_id == user.id and payload_tools is None and use_builtin_tools
     )
@@ -2200,7 +2265,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
         '__event_call__': event_caller,
         '__user__': user.model_dump() if isinstance(user, UserModel) else {},
         '__metadata__': metadata,
-        '__oauth_token__': await get_system_oauth_token(request, user),
+        '__oauth_token__': await get_system_oauth_token(request, user) if widget_context is None else None,
         '__request__': request,
         '__model__': model,
         '__chat_id__': metadata.get('chat_id'),
@@ -2662,6 +2727,9 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 if tool_id.startswith('server:mcp:'):
                     try:
                         server_id = tool_id[len('server:mcp:') :]
+                        context = completion_context(request)
+                        if context is not None:
+                            authorize(context, Operation.CONNECT, tool_id, Destination.TOOL)
 
                         result = await connect_mcp_server(
                             request,
@@ -2701,6 +2769,8 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                                 tool_name = f'{tool_name[:55]}_{hashlib.sha256(tool_name.encode()).hexdigest()[:8]}'
 
                             mcp_tools_dict[tool_name] = {
+                                'tool_id': tool_id,
+                                'widget_dispatch_authorized': context is not None and client.widget_review is not None,
                                 'spec': {
                                     **tool_spec,
                                     'name': tool_name,
@@ -2934,11 +3004,45 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     file_context_enabled = (model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('file_context', True)
 
     if file_context_enabled:
+        file_sources = []
         try:
             form_data, flags = await chat_completion_files_handler(request, form_data, extra_params, user)
-            sources.extend(flags.get('sources', []))
+            file_sources = flags.get('sources', [])
         except Exception as e:
             log.exception(e)
+        if widget_context is not None and file_sources:
+            from open_webui.utils.widget_security.classification import EVIDENCE_UNAVAILABLE, evidence_decision
+            from open_webui.utils.widget_security.pipeline import Reason
+            from open_webui.utils.widget_security.policy import Outcome
+            from open_webui.utils.widget_stream import get_widget_turn
+
+            # Validate the total before spending per-source classifier work.
+            get_source_context(file_sources)
+            checked_sources = []
+            for source in file_sources:
+                citation_keys = ('source_url', 'url', 'source', 'source_name', 'name')
+                citation_fields = []
+                for entry in [source.get('source'), *(source.get('metadata') or [])]:
+                    if not isinstance(entry, dict):
+                        continue
+                    for record in (entry, entry.get('data')):
+                        if isinstance(record, dict):
+                            citation_fields.append({key: record[key] for key in citation_keys
+                                                    if isinstance(record.get(key), str)})
+                decision = await evidence_decision(
+                    widget_context, Operation.SEND_MODEL, Destination.PROVIDER, widget_context.widget_id,
+                    get_source_context([source]).strip(), JSONCodec.dumps(citation_fields, ensure_ascii=False),
+                )
+                if decision.reason is Reason.CONTENT_CHECK_UNAVAILABLE:
+                    raise HTTPException(503, EVIDENCE_UNAVAILABLE)
+                if decision.outcome is Outcome.ALLOW:
+                    checked_sources.append(source)
+            file_sources = checked_sources
+            if turn := get_widget_turn(metadata.get('message_id')):
+                for source in file_sources:
+                    turn.add_source(source)
+                    turn.evidence_ids.update(record['widget_review_id'] for record in source['metadata'])
+        sources.extend(file_sources)
 
     # The tool loop restores these prompts before rebuilding file and tool source context.
     system_message = get_system_message(form_data['messages'])
@@ -3057,7 +3161,7 @@ async def build_chat_response_context(request, form_data, user, model, metadata,
     }
 
 
-async def execute_tool_call(form_data, metadata, event_caller, tool_call):
+async def execute_tool_call(form_data, metadata, event_caller, tool_call, *, request=None):
     error = resolve_tool_call(tool_call, metadata.get('tools', {}))
     if error:
         return {}, error, None, None, False
@@ -3089,6 +3193,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call):
     tool_type = tool.get('type', '')
     direct_tool = tool.get('direct', False)
     allowed_params = tool.get('spec', {}).get('parameters', {}).get('properties', {}).keys()
+    unexpected_params = set(params) - allowed_params
     params = {key: value for key, value in params.items() if key in allowed_params}
 
     try:
@@ -3109,6 +3214,16 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call):
         ):
             return params, 'Error: tool call was not approved.', tool, tool_type, direct_tool
 
+        widget_context = completion_context(request) if request is not None else None
+        if request is not None:
+            authorize_tool(request, tool, name)
+        if widget_context is not None and unexpected_params:
+            raise HTTPException(403, 'Widget tool arguments are unavailable')
+        if tool_type != 'mcp' and widget_context is not None:
+            from open_webui.utils.widget_security.budgets import tool_attempt
+
+            await tool_attempt(widget_context)
+
         if direct_tool:
             if not event_caller:
                 result = 'Error: Browser session is not connected for this direct tool.'
@@ -3128,7 +3243,7 @@ async def execute_tool_call(form_data, metadata, event_caller, tool_call):
         else:
             function = await get_updated_tool_function(
                 function=tool['callable'],
-                extra_params={
+                extra_params={} if widget_context is not None else {
                     '__messages__': form_data.get('messages', []),
                     '__files__': metadata.get('files') or [],
                 },
@@ -3226,7 +3341,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
         }
         try:
             params, result, tool, tool_type, direct_tool = await execute_tool_call(
-                form_data, metadata, event_caller, tool_call
+                form_data, metadata, event_caller, tool_call, request=request
             )
             files, embeds = [], []
             if result is None and tool is None:
@@ -4119,7 +4234,7 @@ async def streaming_chat_response_handler(response, ctx):
         '__event_call__': event_caller,
         '__user__': user.model_dump() if isinstance(user, UserModel) else {},
         '__metadata__': metadata,
-        '__oauth_token__': await get_system_oauth_token(request, user),
+        '__oauth_token__': await get_system_oauth_token(request, user) if completion_context(request) is None else None,
         '__request__': request,
         '__model__': model,
         '__chat_id__': metadata.get('chat_id'),
@@ -4520,6 +4635,8 @@ async def streaming_chat_response_handler(response, ctx):
 
             async def save_current_response_stream():
                 nonlocal stream_size, snapshot_size
+                if metadata.get('widget_session_id'):
+                    return
                 stream_size = snapshot_size = await save_response_stream(
                     request.app.state.redis,
                     response_stream_task_id,
@@ -4781,7 +4898,8 @@ async def streaming_chat_response_handler(response, ctx):
                                 )
 
                             if data:
-                                if 'event' in data and not getattr(request.state, 'direct', False):
+                                if ('event' in data and not metadata.get('widget_session_id')
+                                        and not getattr(request.state, 'direct', False)):
                                     await event_emitter(data.get('event', {}))
 
                                 if 'selected_model_id' in data:
@@ -4850,7 +4968,7 @@ async def streaming_chat_response_handler(response, ctx):
                                     # calls. The outer middleware manages the
                                     # actual completion signal.
                                     if response_metadata:
-                                        if ENABLE_RESPONSES_API_STATEFUL:
+                                        if ENABLE_RESPONSES_API_STATEFUL and completion_context(request) is None:
                                             response_id = response_metadata.pop('response_id', None)
                                             if response_id:
                                                 last_response_id = response_id
@@ -5712,14 +5830,14 @@ async def streaming_chat_response_handler(response, ctx):
                     for tool_call in response_tool_calls:
                         if tool_call.get('function', {}).get('name') != 'delegate_task':
                             tool_results[id(tool_call)] = await execute_tool_call(
-                                form_data, metadata, event_caller, tool_call
+                                form_data, metadata, event_caller, tool_call, request=request
                             )
                     tool_results.update(
                         zip(
                             [id(tool_call) for tool_call in delegate_calls],
                             await asyncio.gather(
                                 *(
-                                    execute_tool_call(form_data, metadata, event_caller, tool_call)
+                                    execute_tool_call(form_data, metadata, event_caller, tool_call, request=request)
                                     for tool_call in delegate_calls
                                 )
                             ),
@@ -5770,7 +5888,8 @@ async def streaming_chat_response_handler(response, ctx):
                         )
 
                         # Extract citation sources from tool results
-                        if citations_enabled and tool_function_name in CITATION_TOOL_NAMES and tool_result:
+                        if (citations_enabled and tool_function_name in CITATION_TOOL_NAMES and tool_result
+                                and completion_context(request) is None):
                             try:
                                 citation_sources = get_citation_source_from_tool_result(
                                     tool_name=tool_function_name,
@@ -5871,6 +5990,9 @@ async def streaming_chat_response_handler(response, ctx):
                             )
                             source_context = source_context.strip()
                             if source_context:
+                                from open_webui.utils.widget_security.budgets import check_external_context
+
+                                check_external_context(request, source_context)
                                 rag_content = await rag_template(
                                     await Config.get('rag.template'),
                                     source_context,
@@ -5900,7 +6022,7 @@ async def streaming_chat_response_handler(response, ctx):
                             'metadata': metadata,
                         }
 
-                        if ENABLE_RESPONSES_API_STATEFUL and last_response_id:
+                        if ENABLE_RESPONSES_API_STATEFUL and last_response_id and completion_context(request) is None:
                             system_message = get_system_message(form_data['messages'])
                             new_form_data['messages'] = (
                                 [system_message] if system_message else []

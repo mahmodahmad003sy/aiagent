@@ -1,4 +1,5 @@
 from __future__ import annotations
+from pathlib import Path
 
 import asyncio
 import copy
@@ -184,6 +185,8 @@ from open_webui.routers import (
     tools,
     users,
     utils,
+    widget_crawl,
+    widgets,
 )
 from open_webui.routers.retrieval import (
     get_ef,
@@ -216,6 +219,7 @@ from open_webui.tasks import (
     stop_item_tasks,
     stop_task,
 )  # Import from tasks.py
+from open_webui.branding import BRAND_DESCRIPTION, BRAND_NAME, BRAND_SHORT_NAME
 from open_webui.utils import logger
 from open_webui.utils.access_control import has_permission
 from open_webui.utils.access_control.folders import has_folder_write_access
@@ -234,6 +238,8 @@ from open_webui.utils.auth import (
 from open_webui.utils.chat import (
     chat_completed as chat_completed_handler,
 )
+from open_webui.utils.widget_security.audit import install_log_filters
+from open_webui.utils.widget_security.http import authorize_completion
 from open_webui.utils.chat import (
     generate_chat_completion as chat_completion_handler,
 )
@@ -294,6 +300,7 @@ if SAFE_MODE:
     # Functions.deactivate_all_functions() is awaited in lifespan below
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
+install_log_filters(WEBUI_SECRET_KEY)
 log = logging.getLogger(__name__)
 
 
@@ -338,28 +345,67 @@ class CORSStaticFiles(StaticFiles):
         return response
 
 
+class WidgetPublicCORSMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') != 'http' or not scope.get('path', '').startswith('/api/v1/widgets/public'):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {key.lower(): value for key, value in scope.get('headers', [])}
+        origin = headers.get(b'origin')
+        size = 0
+
+        async def receive_with_limit():
+            nonlocal size
+            message = await receive()
+            if message['type'] == 'http.request':
+                size += len(message.get('body', b''))
+                if size > widgets.PUBLIC_WIDGET_REQUEST_BODY_LIMIT:
+                    raise HTTPException(413, 'Request too large')
+            return message
+
+        body_receiver = receive_with_limit if scope.get('method') == 'POST' else receive
+        if not origin:
+            await self.app(scope, body_receiver, send)
+            return
+
+        cors_headers = [
+            (b'access-control-allow-origin', origin),
+            (b'access-control-allow-methods', b'GET,POST,OPTIONS'),
+            (b'access-control-allow-headers', b'authorization,content-type,x-widget-token'),
+            (b'access-control-max-age', b'600'),
+            (b'vary', b'Origin'),
+        ]
+
+        if scope.get('method') == 'OPTIONS':
+            await send({'type': 'http.response.start', 'status': 204, 'headers': cors_headers})
+            await send({'type': 'http.response.body', 'body': b''})
+            return
+
+        async def send_with_cors(message):
+            if message.get('type') == 'http.response.start':
+                existing = {key.lower() for key, _ in message.get('headers', [])}
+                message['headers'] = list(message.get('headers', [])) + [
+                    header for header in cors_headers if header[0] not in existing
+                ]
+            await send(message)
+
+        await self.app(scope, body_receiver, send_with_cors)
+
+
 if LOG_FORMAT != 'json':
-    banner = rf"""
- ██████╗ ██████╗ ███████╗███╗   ██╗    ██╗    ██╗███████╗██████╗ ██╗   ██╗██╗
-██╔═══██╗██╔══██╗██╔════╝████╗  ██║    ██║    ██║██╔════╝██╔══██╗██║   ██║██║
-██║   ██║██████╔╝█████╗  ██╔██╗ ██║    ██║ █╗ ██║█████╗  ██████╔╝██║   ██║██║
-██║   ██║██╔═══╝ ██╔══╝  ██║╚██╗██║    ██║███╗██║██╔══╝  ██╔══██╗██║   ██║██║
-╚██████╔╝██║     ███████╗██║ ╚████║    ╚███╔███╔╝███████╗██████╔╝╚██████╔╝██║
- ╚═════╝ ╚═╝     ╚══════╝╚═╝  ╚═══╝     ╚══╝╚══╝ ╚══════╝╚═════╝  ╚═════╝ ╚═╝
-
-
-v{VERSION} - building the best AI user interface.
+    banner = f"""
+{BRAND_NAME} v{VERSION}
 {f'Commit: {WEBUI_BUILD_HASH}' if WEBUI_BUILD_HASH != 'dev-build' else ''}
-https://github.com/open-webui/open-webui
 """
     try:
         print(banner)
     except UnicodeEncodeError:
         # Stdout can't encode the box-drawing banner (Windows cp1252, redirected/headless stdout); fall back to ASCII.
-        # LICENSE covers this Open WebUI CLI identifier.
-        # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-        # https://docs.openwebui.com/license.
-        print(f'Open WebUI v{VERSION} - building the best AI user interface.\nhttps://github.com/open-webui/open-webui')
+        print(f'{BRAND_NAME} v{VERSION}')
 
 
 @asynccontextmanager
@@ -430,6 +476,9 @@ async def lifespan(app: FastAPI):
     app.state.periodic_socket_authentication = asyncio.create_task(periodic_socket_authentication())
     app.state.periodic_usage_pool_cleanup = asyncio.create_task(periodic_usage_pool_cleanup())
     app.state.periodic_session_pool_cleanup = asyncio.create_task(periodic_session_pool_cleanup())
+    from open_webui.utils.widget_security.budgets import purge_idle_ledgers
+
+    app.state.widget_budget_cleanup = asyncio.create_task(purge_idle_ledgers())
 
     from open_webui.utils.automations import scheduler_worker_loop
 
@@ -501,10 +550,13 @@ async def lifespan(app: FastAPI):
         except Exception as e:
             log.warning(f'License data retrieval failed during startup: {e}')
 
-    app.state.startup_complete = True
-    await publish_event(app, EVENTS.SYSTEM_STARTUP_COMPLETED, source='system')
+    from open_webui.utils.widget_security.detector_service import configure_widget_detectors
 
-    yield
+    async with configure_widget_detectors():
+        app.state.startup_complete = True
+        await publish_event(app, EVENTS.SYSTEM_STARTUP_COMPLETED, source='system')
+
+        yield
 
     await publish_event(app, EVENTS.SYSTEM_SHUTDOWN_STARTED, source='system')
     await app_connections.close()
@@ -526,6 +578,7 @@ async def lifespan(app: FastAPI):
     app.state.periodic_socket_authentication.cancel()
     app.state.periodic_usage_pool_cleanup.cancel()
     app.state.periodic_session_pool_cleanup.cancel()
+    app.state.widget_budget_cleanup.cancel()
     app.state.scheduler_worker_loop.cancel()
 
     await publish_event(app, EVENTS.SYSTEM_SHUTDOWN_COMPLETED, source='system')
@@ -535,11 +588,8 @@ async def lifespan(app: FastAPI):
 # response_model routes keep FastAPI's Pydantic fast path either way.
 apply_orjson_http_json()
 
-# LICENSE covers this Open WebUI API metadata identifier.
-# Do not alter, remove, obscure, or replace it except as LICENSE permits:
-# https://docs.openwebui.com/license.
 app = FastAPI(
-    title='Open WebUI',
+    title=BRAND_NAME,
     docs_url='/docs' if ENV == 'dev' else None,
     openapi_url='/openapi.json' if ENV == 'dev' else None,
     redoc_url=None,
@@ -566,10 +616,6 @@ app.state.oauth_client_manager = oauth_client_manager
 app.state.instance_id = None
 app.state.redis = None
 
-# LICENSE covers this Open WebUI branding surface, including name, logo,
-# visual, textual, symbolic identifiers, metadata, and surrounding UI.
-# Do not alter, remove, obscure, or replace it except as LICENSE permits:
-# https://docs.openwebui.com/license.
 app.state.WEBUI_NAME = WEBUI_NAME
 app.state.LICENSE_METADATA = None
 app.state.USER_COUNT = None
@@ -868,6 +914,7 @@ app.add_middleware(
     allow_methods=['*'],
     allow_headers=['*'],
 )
+app.add_middleware(WidgetPublicCORSMiddleware)
 
 
 app.mount('/ws', socket_app)
@@ -889,6 +936,8 @@ app.include_router(configs.router, prefix='/api/v1/configs', tags=['configs'])
 app.include_router(auths.router, prefix='/api/v1/auths', tags=['auths'])
 app.include_router(mfa.router, prefix='/api/v1/auths/mfa', tags=['auths'])
 app.include_router(users.router, prefix='/api/v1/users', tags=['users'])
+app.include_router(widgets.router, prefix='/api/v1/widgets', tags=['widgets'])
+app.include_router(widget_crawl.router, prefix='/api/v1/widgets', tags=['widgets'])
 
 
 app.include_router(apps.router, prefix='/api/v1/apps', tags=['apps'])
@@ -1150,6 +1199,7 @@ async def chat_completion(
     form_data: dict,
     user=Depends(get_verified_user),
 ):
+    authorize_completion(request, user, form_data.get('model'), initial=True)
     if not request.app.state.MODELS:
         await get_all_models(request, user=user)
 
@@ -1330,6 +1380,8 @@ async def chat_completion(
             'user_message_id': user_message.get('id') if user_message else None,
             'assistant_message_id': form_data.pop('assistant_message_id', None),
             'session_id': form_data.pop('session_id', None),
+            # Set server-side by the public widget router only; never read from the request body.
+            'widget_session_id': getattr(request.state, 'widget_session_id', None),
             'automation_id': automation_id,
             'folder_id': form_data.pop('folder_id', None),
             'filter_ids': form_data.pop('filter_ids', []),
@@ -1698,6 +1750,15 @@ async def chat_completion(
                     pass
                 raise  # re-raise to ensure proper task cancellation handling
             except Exception as e:
+                if metadata.get('widget_session_id'):
+                    from open_webui.utils.widget_security.budgets import BudgetExceeded, LIMIT_MESSAGE
+                    from open_webui.utils.widget_security.delivery import WIDGET_ERROR_MESSAGE
+
+                    if isinstance(e, BudgetExceeded):
+                        error_detail = LIMIT_MESSAGE
+                        raise
+                    error_detail = WIDGET_ERROR_MESSAGE
+                    raise HTTPException(502, error_detail) from None
                 error_detail = e.detail if isinstance(e, HTTPException) else str(e)
                 if not (metadata.get('session_id') and metadata.get('chat_id')):
                     raise
@@ -2968,10 +3029,6 @@ async def oauth_backchannel_logout(
 async def get_manifest_json():
     external_pwa_manifest_url = getattr(app.state, 'EXTERNAL_PWA_MANIFEST_URL', None)
     if external_pwa_manifest_url:
-        # LICENSE covers this install-time Open WebUI branding surface, including
-        # names, logos, manifests, metadata, and surrounding UI.
-        # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-        # https://docs.openwebui.com/license.
         session = await get_session()
         async with session.get(
             external_pwa_manifest_url,
@@ -2980,21 +3037,14 @@ async def get_manifest_json():
             r.raise_for_status()
             return await r.json()
     else:
-        # LICENSE covers this generated Open WebUI install branding surface,
-        # including names, logos, manifests, metadata, and surrounding UI.
-        # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-        # https://docs.openwebui.com/license.
         return {
             'name': app.state.WEBUI_NAME,
-            'short_name': app.state.WEBUI_NAME,
-            'description': f'{app.state.WEBUI_NAME} is an open, extensible, user-friendly interface for AI that adapts to your workflow.',
+            'short_name': BRAND_SHORT_NAME,
+            'description': BRAND_DESCRIPTION,
             'start_url': '/',
             'display': 'standalone',
             'background_color': '#343541',
             'icons': [
-                # LICENSE covers this Open WebUI install icon.
-                # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-                # https://docs.openwebui.com/license.
                 {
                     'src': '/static/logo.png',
                     'type': 'image/png',
@@ -3019,9 +3069,6 @@ async def get_manifest_json():
 @app.get('/opensearch.xml')
 async def get_opensearch_xml():
     webui_url = await Config.get('webui.url')
-    # LICENSE covers this Open WebUI search identifier.
-    # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-    # https://docs.openwebui.com/license.
     xml_content = rf"""
     <OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/" xmlns:moz="http://www.mozilla.org/2006/browser/search/">
     <ShortName>{app.state.WEBUI_NAME}</ShortName>
@@ -3119,6 +3166,15 @@ mimetypes.add_type('text/javascript', '.mjs')
 mimetypes.add_type('application/wasm', '.wasm')
 
 # Serve build-time static assets (CSS, JS, images, favicon, etc.)
+@app.get('/preview/{widget_id}', include_in_schema=False)
+async def widget_preview_page(widget_id: str):
+    return FileResponse(
+        Path(__file__).resolve().parent / 'static/widget/preview.html',
+        media_type='text/html',
+        headers={'Referrer-Policy': 'same-origin', 'Cache-Control': 'no-store'},
+    )
+
+
 app.mount('/static', StaticFiles(directory=STATIC_DIR), name='static')
 
 

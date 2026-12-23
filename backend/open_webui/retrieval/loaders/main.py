@@ -375,6 +375,12 @@ class Loader:
         loop for the entire parse — minutes for large PDFs. This offloads
         the work to a worker thread so the loop stays responsive.
         """
+        from open_webui.utils.widget_security.connections import connect, effect_context
+        from open_webui.utils.widget_security.pipeline import Destination
+
+        # External loaders can make their own requests and redirects outside the widget transport.
+        if self.engine:
+            connect(effect_context.get(), Destination.PROVIDER, approved=False)
         # Group lookup is async-only, so it must happen before `load`
         # is offloaded to a thread without a running event loop.
         if self.engine == 'external' and self.user_groups is None:
@@ -382,7 +388,11 @@ class Loader:
                 self.config['rag.external_document_loader_headers'], self.user
             )
 
-        return await asyncio.to_thread(self.load, filename, file_content_type, file_path)
+        from open_webui.utils.widget_security.budgets import job_attempt, job_thread
+
+        if self.engine:
+            await job_attempt('extraction')
+        return await job_thread(self.load, filename, file_content_type, file_path, timeout=90)
 
     def _is_text_file(self, file_ext: str, file_content_type: str) -> bool:
         return file_ext in known_source_ext or (

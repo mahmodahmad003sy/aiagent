@@ -56,6 +56,7 @@ from open_webui.utils.session_pool import (
 )
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.ext.asyncio import AsyncSession
+from open_webui.branding import BRAND_NAME, BRAND_WEBSITE
 
 log = logging.getLogger(__name__)
 
@@ -148,6 +149,90 @@ def openai_reasoning_model_handler(payload):
             payload['messages'][0]['role'] = 'developer'
 
     return payload
+
+
+async def get_headers_and_cookies(
+    request: Request,
+    url,
+    key=None,
+    config=None,
+    metadata: dict | None = None,
+    user: UserModel = None,
+):
+    cookies = {}
+    headers = {
+        'Content-Type': 'application/json',
+        **(
+            {
+                **({'HTTP-Referer': BRAND_WEBSITE} if BRAND_WEBSITE else {}),
+                'X-Title': BRAND_NAME,
+            }
+            if 'openrouter.ai' in url
+            else {}
+        ),
+    }
+
+    widget_request = getattr(request.state, 'public_widget_request', False)
+    if ENABLE_FORWARD_USER_INFO_HEADERS and user and not widget_request:
+        headers = include_user_info_headers(headers, user)
+        if metadata and metadata.get('chat_id'):
+            headers[FORWARD_SESSION_INFO_HEADER_CHAT_ID] = metadata.get('chat_id')
+
+    token = None
+    auth_type = config.get('auth_type')
+    if widget_request and auth_type in {'session', 'system_oauth'}:
+        raise HTTPException(403, 'This model connection requires a separate account')
+
+    if auth_type == 'bearer' or auth_type is None:
+        # Default to bearer if not specified
+        token = f'{key}'
+    elif auth_type == 'none':
+        token = None
+    elif auth_type == 'session':
+        cookies = request.cookies
+        token = request.state.token.credentials
+    elif auth_type == 'system_oauth':
+        cookies = request.cookies
+
+        oauth_token = None
+        try:
+            if request.cookies.get('oauth_session_id', None):
+                oauth_token = await request.app.state.oauth_manager.get_oauth_token(
+                    user.id,
+                    request.cookies.get('oauth_session_id', None),
+                )
+        except Exception as e:
+            log.error(f'Error getting OAuth token: {e}')
+
+        if oauth_token:
+            token = f'{oauth_token.get("access_token", "")}'
+
+    elif auth_type in ('azure_ad', 'microsoft_entra_id'):
+        token = get_microsoft_entra_id_access_token()
+
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+
+    if not widget_request and config.get('headers') and isinstance(config.get('headers'), dict):
+        custom_headers = await get_custom_headers(config.get('headers'), user, metadata, request=request)
+        headers.update(custom_headers)
+
+    return headers, cookies
+
+
+def get_microsoft_entra_id_access_token():
+    """
+    Get Microsoft Entra ID access token using DefaultAzureCredential for Azure OpenAI.
+    Returns the token string or None if authentication fails.
+    """
+    try:
+        token_provider = get_bearer_token_provider(
+            DefaultAzureCredential(), 'https://cognitiveservices.azure.com/.default'
+        )
+        return token_provider()
+    except Exception as e:
+        log.error(f'Error getting Microsoft Entra ID access token: {e}')
+        return None
 
 
 ##########################################
@@ -578,12 +663,9 @@ async def speech(request: Request, user=Depends(get_verified_user)):
                 except Exception:
                     detail = f'External: {e}'
 
-            # LICENSE covers this Open WebUI error identifier.
-            # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-            # https://docs.openwebui.com/license.
             raise HTTPException(
                 status_code=r.status if r else 500,
-                detail=detail if detail else 'Open WebUI: Server Connection Error',
+                detail=detail if detail else f'{BRAND_NAME}: Server Connection Error',
             )
 
     except ValueError:
@@ -845,10 +927,7 @@ async def get_models(request: Request, url_idx: int | None = None, user=Depends(
             except aiohttp.ClientError as e:
                 # ClientError covers all aiohttp requests issues
                 log.exception(f'Client error: {str(e)}')
-                # LICENSE covers this Open WebUI error identifier.
-                # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-                # https://docs.openwebui.com/license.
-                raise HTTPException(status_code=500, detail='Open WebUI: Server Connection Error')
+                raise HTTPException(status_code=500, detail=f'{BRAND_NAME}: Server Connection Error')
             except Exception as e:
                 log.exception(f'Unexpected error: {e}')
                 error_detail = f'Unexpected error: {str(e)}'
@@ -1573,6 +1652,20 @@ async def generate_chat_completion(
     if not is_streaming_request:
         payload.pop('stream_options', None)
 
+    from open_webui.utils.widget_security.budgets import meter_stream, reported_usage, reserve_chat, settle
+    from open_webui.utils.widget_security.connections import connect, effect_context
+    from open_webui.utils.widget_security.delivery import WIDGET_ERROR_MESSAGE
+    from open_webui.utils.widget_security.pipeline import Destination
+
+    connect(effect_context.get(), Destination.PROVIDER)
+    widget_request = effect_context.get() is not None
+    budget_ticket = await reserve_chat(
+        payload, 'responses' if is_responses else 'openai',
+        external_tokens=getattr(request.state, 'widget_rag_tokens', 0),
+        context_window=api_config.get('widget_context_window'),
+        reasoning=is_openai_new_model(payload.get('model', '')),
+        stream_usage=api_config.get('widget_stream_usage', 'api.openai.com' in url),
+    )
     payload = JSONCodec.dumps(payload)
 
     r = None
@@ -1590,7 +1683,11 @@ async def generate_chat_completion(
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(stream=is_streaming_request),
+            allow_redirects=budget_ticket is None,
         )
+
+        if widget_request and r.status >= 400:
+            return JSONResponse(status_code=r.status, content={'error': {'message': WIDGET_ERROR_MESSAGE}})
 
         # Check if response is SSE
         if 'text/event-stream' in r.headers.get('Content-Type', ''):
@@ -1636,8 +1733,9 @@ async def generate_chat_completion(
                     )
 
             streaming = True
+            source = stream_wrapper(r)
             return StreamingResponse(
-                stream_wrapper(r),
+                meter_stream(source, budget_ticket) if budget_ticket is not None else source,
                 status_code=r.status,
                 headers=_clean_proxy_headers(r.headers),
             )
@@ -1645,6 +1743,8 @@ async def generate_chat_completion(
             try:
                 response = await r.json(loads=JSONCodec.loads)
             except Exception as e:
+                if widget_request:
+                    return JSONResponse(status_code=502, content={'error': {'message': WIDGET_ERROR_MESSAGE}})
                 log.error(e)
                 response = await r.text()
 
@@ -1666,11 +1766,15 @@ async def generate_chat_completion(
                     return PlainTextResponse(status_code=r.status, content=response, headers=retry_headers)
 
             # Convert Responses API result to simple format
+            if budget_ticket is not None:
+                await settle(budget_ticket, reported_usage(response))
             if is_responses and isinstance(response, dict):
                 response = convert_responses_result(response)
 
             return response
     except Exception as e:
+        if widget_request:
+            raise HTTPException(502, WIDGET_ERROR_MESSAGE) from None
         log.exception(e)
 
         raise HTTPException(
@@ -2037,12 +2141,9 @@ async def proxy(path: str, request: Request, user=Depends(get_verified_user)):
         raise
     except Exception as e:
         log.exception(e)
-        # LICENSE covers this Open WebUI error identifier.
-        # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-        # https://docs.openwebui.com/license.
         raise HTTPException(
             status_code=r.status if r else 500,
-            detail='Open WebUI: Server Connection Error',
+            detail=f'{BRAND_NAME}: Server Connection Error',
         )
     finally:
         if not streaming:

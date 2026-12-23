@@ -98,14 +98,9 @@
 							/>
 						</AdminSettingField>
 
-						<!-- LICENSE covers this Open WebUI wordmark.
-							Do not alter, remove, obscure, or replace it except as LICENSE permits:
-							https://docs.openwebui.com/license. -->
 						<AdminSettingRow
-							label={$i18n.t('settings.admin.codeExecution.codeExecutionJupyterAuth.label')}
-							description={$i18n.t(
-								'settings.admin.codeExecution.codeExecutionJupyterAuth.description'
-							)}
+							label={$i18n.t('Jupyter Auth')}
+							description={$i18n.t('Select how {{APP_NAME}} authenticates with the Jupyter server.')}
 						>
 							<SettingsSelect
 								bind:value={config.CODE_EXECUTION_JUPYTER_AUTH}
@@ -212,14 +207,9 @@
 							/>
 						</AdminSettingField>
 
-						<!-- LICENSE covers this Open WebUI wordmark.
-							Do not alter, remove, obscure, or replace it except as LICENSE permits:
-							https://docs.openwebui.com/license. -->
 						<AdminSettingRow
-							label={$i18n.t('settings.admin.codeExecution.codeInterpreterJupyterAuth.label')}
-							description={$i18n.t(
-								'settings.admin.codeExecution.codeInterpreterJupyterAuth.description'
-							)}
+							label={$i18n.t('Jupyter Auth')}
+							description={$i18n.t('Select how {{APP_NAME}} authenticates with the Jupyter server.')}
 						>
 							<SettingsSelect
 								bind:value={config.CODE_INTERPRETER_JUPYTER_AUTH}

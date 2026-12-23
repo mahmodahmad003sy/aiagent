@@ -103,7 +103,13 @@ async def send_request(
     metadata: dict | None = None,
     api_config: dict | None = None,
     request: Request | None = None,
+    budget_ticket=None,
 ):
+    from open_webui.utils.widget_security.budgets import meter_stream, reported_usage, settle
+    from open_webui.utils.widget_security.connections import effect_context
+    from open_webui.utils.widget_security.delivery import WIDGET_ERROR_MESSAGE
+
+    widget_request = effect_context.get() is not None
     r = None
     streaming = False
     try:
@@ -119,9 +125,12 @@ async def send_request(
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(stream=stream),
+            allow_redirects=budget_ticket is None,
         )
 
         if not r.ok:
+            if widget_request:
+                raise HTTPException(status_code=r.status, detail=WIDGET_ERROR_MESSAGE)
             retry_headers = {k: v for k, v in r.headers.items() if k.lower() in ('retry-after', 'retry-after-ms')}
             try:
                 res = await r.json(loads=JSONCodec.loads)
@@ -160,20 +169,26 @@ async def send_request(
                 response_headers['Content-Type'] = content_type
 
             streaming = True
+            source = stream_wrapper(r, passthrough=passthrough)
             return StreamingResponse(
-                stream_wrapper(r, passthrough=passthrough),
+                meter_stream(source, budget_ticket) if budget_ticket is not None else source,
                 status_code=r.status,
                 headers=response_headers,
             )
         else:
             try:
-                return await r.json(loads=JSONCodec.loads)
+                result = await r.json(loads=JSONCodec.loads)
+                if budget_ticket is not None:
+                    await settle(budget_ticket, reported_usage(result))
+                return result
             except Exception:
                 return None
 
     except HTTPException:
         raise
     except Exception as e:
+        if widget_request:
+            raise HTTPException(502, WIDGET_ERROR_MESSAGE) from None
         raise HTTPException(
             status_code=r.status if r else 500,
             detail=f'Ollama: {e}' if str(e) else ERROR_MESSAGES.SERVER_CONNECTION_ERROR,
@@ -1192,6 +1207,15 @@ async def generate_chat_completion(
     prefix_id = api_config.get('prefix_id')
     payload['model'] = strip_provider_model_prefix(payload['model'], prefix_id)
 
+    from open_webui.utils.widget_security.budgets import reserve_chat
+    from open_webui.utils.widget_security.connections import connect, effect_context
+    from open_webui.utils.widget_security.pipeline import Destination
+
+    connect(effect_context.get(), Destination.PROVIDER)
+    budget_ticket = await reserve_chat(
+        payload, 'ollama', external_tokens=getattr(request.state, 'widget_rag_tokens', 0),
+        context_window=api_config.get('widget_context_window'),
+    )
     return await send_request(
         f'{url}/api/chat',
         payload=JSONCodec.dumps(payload),
@@ -1202,6 +1226,7 @@ async def generate_chat_completion(
         metadata=metadata,
         api_config=api_config,
         request=request,
+        budget_ticket=budget_ticket,
     )
 
 
