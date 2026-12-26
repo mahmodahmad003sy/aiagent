@@ -1,7 +1,7 @@
 """Exercise production HTML parsing without starting the app/database."""
 import ast
 import json
-import runpy
+import sys
 import unittest
 from pathlib import Path
 from dataclasses import dataclass
@@ -11,9 +11,7 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 
 ROOT = Path(__file__).resolve().parents[1]
-extract_metasolutions_page = runpy.run_path(str(ROOT / 'backend/open_webui/utils/widget_crawl_next_data.py'))[
-    'extract_metasolutions_page'
-]
+exec((ROOT / 'backend/open_webui/utils/widget_crawl_next_data.py').read_text(encoding='utf-8'))
 exec((ROOT / 'backend/open_webui/utils/widget_crawl_urls.py').read_text(encoding='utf-8'))
 
 
