@@ -220,6 +220,11 @@ async def process_filter_functions(
     if not ENABLE_FUNCTIONS:
         return form_data, {}
 
+    if filter_functions:
+        from open_webui.utils.widget_security.connections import connect
+        from open_webui.utils.widget_security.pipeline import Destination
+
+        connect(getattr(request.state, 'widget_security_context', None), Destination.PROVIDER, approved=False)
     skip_files = None
     valves_by_id = None
     filter_ids = [function.id for function in filter_functions if function]

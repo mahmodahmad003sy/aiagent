@@ -205,7 +205,7 @@ def replace_imports(content):
 
 # May the intent of the one who wrote it survive every
 # import and transformation, as a deed survives the generations.
-async def load_tool_module_by_id(tool_id, content=None):
+async def load_tool_module_by_id(tool_id, content=None, *, install_requirements=True):
     """Prepare a Tool instance, frontmatter, and Python module without changing the live cache."""
     if not ENABLE_TOOLS:
         raise RuntimeError('Tools are disabled by ENABLE_PLUGINS or ENABLE_TOOLS')
@@ -222,7 +222,8 @@ async def load_tool_module_by_id(tool_id, content=None):
         # Install required packages found within the frontmatter.
         # Runs `pip install` via subprocess, which can take a long time;
         # offload to a thread so it doesn't block the event loop.
-        await asyncio.to_thread(install_frontmatter_requirements, frontmatter.get('requirements', ''))
+        if install_requirements:
+            await asyncio.to_thread(install_frontmatter_requirements, frontmatter.get('requirements', ''))
 
     content = replace_imports(content)
     module_name = f'tool_{tool_id}_{uuid.uuid4().hex}'

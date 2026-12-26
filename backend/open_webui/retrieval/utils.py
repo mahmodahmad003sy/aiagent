@@ -926,6 +926,10 @@ async def agenerate_openai_batch_embeddings(
     prefix: str = None,
     user: UserModel = None,
 ) -> list[list[float]]:
+    from open_webui.utils.widget_security.budgets import meter_embedding, reported_usage, settle
+    from open_webui.utils.widget_security.connections import provider_connect
+
+    provider_connect()
     log.debug('agenerate_openai_batch_embeddings:model %s batch size: %s', model, len(texts))
     form_data = {'input': texts, 'model': model}
     if isinstance(RAG_EMBEDDING_PREFIX_FIELD_NAME, str) and isinstance(prefix, str):
@@ -935,6 +939,7 @@ async def agenerate_openai_batch_embeddings(
     if ENABLE_FORWARD_USER_INFO_HEADERS and user:
         headers = include_user_info_headers(headers, user)
 
+    ticket = await meter_embedding(texts, prefix, model)
     async with aiohttp.ClientSession(
         trust_env=True, timeout=aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT)
     ) as session:
@@ -943,9 +948,12 @@ async def agenerate_openai_batch_embeddings(
             headers=headers,
             json=form_data,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            allow_redirects=ticket is None,
         ) as r:
             r.raise_for_status()
             data = await r.json()
+            if ticket is not None:
+                await settle(ticket, reported_usage(data, embedding=True))
             if 'data' in data:
                 return [item['embedding'] for item in data['data']]
             else:
@@ -1003,6 +1011,10 @@ async def agenerate_azure_openai_batch_embeddings(
     prefix: str = None,
     user: UserModel = None,
 ) -> list[list[float]]:
+    from open_webui.utils.widget_security.budgets import meter_embedding, reported_usage, settle
+    from open_webui.utils.widget_security.connections import provider_connect
+
+    provider_connect()
     log.debug('agenerate_azure_openai_batch_embeddings:deployment %s batch size: %s', model, len(texts))
     form_data = {'input': texts}
     if isinstance(RAG_EMBEDDING_PREFIX_FIELD_NAME, str) and isinstance(prefix, str):
@@ -1017,6 +1029,7 @@ async def agenerate_azure_openai_batch_embeddings(
     if ENABLE_FORWARD_USER_INFO_HEADERS and user:
         headers = include_user_info_headers(headers, user)
 
+    ticket = await meter_embedding(texts, prefix, model)
     async with aiohttp.ClientSession(
         trust_env=True, timeout=aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT)
     ) as session:
@@ -1025,9 +1038,12 @@ async def agenerate_azure_openai_batch_embeddings(
             headers=headers,
             json=form_data,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            allow_redirects=ticket is None,
         ) as r:
             r.raise_for_status()
             data = await r.json()
+            if ticket is not None:
+                await settle(ticket, reported_usage(data, embedding=True))
             if 'data' in data:
                 return [item['embedding'] for item in data['data']]
             else:
@@ -1075,6 +1091,10 @@ async def agenerate_ollama_batch_embeddings(
     prefix: str = None,
     user: UserModel = None,
 ) -> list[list[float]]:
+    from open_webui.utils.widget_security.budgets import meter_embedding, reported_usage, settle
+    from open_webui.utils.widget_security.connections import provider_connect
+
+    provider_connect()
     log.debug('agenerate_ollama_batch_embeddings:model %s batch size: %s', model, len(texts))
     form_data = {'input': texts, 'model': model, 'truncate': True}
     if isinstance(RAG_EMBEDDING_PREFIX_FIELD_NAME, str) and isinstance(prefix, str):
@@ -1084,6 +1104,7 @@ async def agenerate_ollama_batch_embeddings(
     if ENABLE_FORWARD_USER_INFO_HEADERS and user:
         headers = include_user_info_headers(headers, user)
 
+    ticket = await meter_embedding(texts, prefix, model)
     async with aiohttp.ClientSession(
         trust_env=True, timeout=aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT)
     ) as session:
@@ -1092,12 +1113,15 @@ async def agenerate_ollama_batch_embeddings(
             headers=headers,
             json=form_data,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            allow_redirects=ticket is None,
         ) as r:
             if r.status != 200:
                 error_data = await r.json()
                 error_detail = error_data.get('error', str(error_data))
                 raise Exception(f'Ollama embed error ({r.status}): {error_detail}')
             data = await r.json()
+            if ticket is not None:
+                await settle(ticket, reported_usage(data, embedding=True))
             if 'embeddings' in data:
                 return data['embeddings']
             else:
@@ -1118,6 +1142,8 @@ def get_embedding_function(
     if embedding_engine == '':
         # Sentence transformers: CPU-bound sync operation
         async def async_embedding_function(query, prefix=None, user=None):
+            from open_webui.utils.widget_security.budgets import job_thread, meter_embedding
+
             if USE_SLIM:
                 raise HTTPException(503, 'Configure an external embedding engine (openai, ollama, azure_openai).')
             # Deferred so a missing local model degrades RAG instead of crashing boot.
@@ -1136,7 +1162,8 @@ def get_embedding_function(
                         **({'prompt': prefix} if prefix else {}),
                     ).tolist()
 
-            return await asyncio.to_thread(encode)
+            await meter_embedding(query, prefix, embedding_model, local=True)
+            return await job_thread(encode, timeout=90)
 
         return async_embedding_function
     elif embedding_engine in ['ollama', 'openai', 'azure_openai']:
@@ -1264,9 +1291,14 @@ def get_reranking_function(reranking_engine, reranking_model, reranking_function
     if reranking_function is None:
         return None
     if reranking_engine == 'external':
-        return lambda query, documents, user=None: reranking_function.predict(
-            [(query, doc.page_content) for doc in documents], user=user
-        )
+        def predict_external(query, documents, user=None):
+            from open_webui.utils.widget_security.connections import connect, effect_context
+            from open_webui.utils.widget_security.pipeline import Destination
+
+            connect(effect_context.get(), Destination.PROVIDER, approved=False)
+            return reranking_function.predict([(query, doc.page_content) for doc in documents], user=user)
+
+        return predict_external
     else:
 
         def predict(query, documents, user=None):
@@ -1835,6 +1867,10 @@ class RerankCompressor(BaseDocumentCompressor):
 
         scores = None
         if reranking:
+            from open_webui.utils.widget_security.budgets import active_scope, meter_embedding
+
+            if active_scope.get() is not None:
+                await meter_embedding([query, *(doc.page_content for doc in documents)], None)
             scores = await asyncio.to_thread(self.reranking_function, query, documents)
         else:
             query_embedding = await self.embedding_function(query, RAG_EMBEDDING_QUERY_PREFIX)

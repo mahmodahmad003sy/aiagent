@@ -150,38 +150,18 @@
 						</div>
 					{/if}
 
-					<a
-						class="mt-2 inline-block text-[0.6875rem] text-gray-500 underline decoration-gray-300 underline-offset-4 hover:text-gray-700 dark:text-gray-500 dark:decoration-gray-700 dark:hover:text-gray-300"
-						href="https://github.com/open-webui/openapi-servers"
-						target="_blank"
-						rel="noopener noreferrer">{$i18n.t('Learn more about OpenAPI tool servers.')} ↗</a
-					>
+					<div class="mt-1 {helpTextClass}">
+						{$i18n.t('Connect to your own OpenAPI compatible external tool servers.')}
+					</div>
+					<div class={helpTextClass}>
+						<p>
+							{$i18n.t(
+								'CORS must be properly configured by the provider to allow requests from {{APP_NAME}}.'
+							)}
+						</p>
+					</div>
 				</div>
 			</section>
-
-			<section class="mt-6" aria-labelledby="terminal-connections-heading">
-				<Terminals bind:servers={terminalServerConfigs} onChange={() => updateHandler()} />
-			</section>
-
-			<div class="mt-6">
-				<div
-					class="space-y-3 border-t border-gray-100/50 pt-4 text-[0.6875rem] leading-relaxed text-gray-400 dark:border-white/[0.04] dark:text-gray-600"
-				>
-					<p>
-						{$i18n.t(
-							'Connections managed through the Admin Panel are recommended for everyday use. Direct connections provide convenient access to your own endpoints, but rely on your browser session to keep requests running, making them better suited to testing and temporary use.'
-						)}
-					</p>
-					<p>
-						<!-- LICENSE covers this Open WebUI wordmark.
-							Do not alter, remove, obscure, or replace it except as LICENSE permits:
-							https://docs.openwebui.com/license. -->
-						{$i18n.t(
-							'CORS must be properly configured by the provider to allow requests from Open WebUI.'
-						)}
-					</p>
-				</div>
-			</div>
 		{:else}
 			<div class="flex h-full justify-center">
 				<div class="my-auto">

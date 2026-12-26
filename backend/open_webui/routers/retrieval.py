@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import mimetypes
 import os
@@ -1374,6 +1375,18 @@ def save_docs_to_vector_db(
     add: bool = False,
     user=None,
 ) -> bool:
+    from open_webui.utils.widget_security.classification import EVIDENCE_UNAVAILABLE
+    from open_webui.utils.widget_security.connections import effect_context
+    from open_webui.utils.widget_security.policy import Operation
+
+    widget_context = effect_context.get()
+    if widget_context is None and _is_document_collection_id(collection_name):
+        from open_webui.utils.widget_evidence import deny_generic_widget_index
+
+        asyncio.run_coroutine_threadsafe(
+            deny_generic_widget_index(collection_name), request.app.state.main_loop,
+        ).result(timeout=RAG_EMBEDDING_TIMEOUT)
+
     def _get_docs_info(docs: list[Document]) -> str:
         docs_info = set()
 
@@ -1390,10 +1403,11 @@ def save_docs_to_vector_db(
 
         return ', '.join(docs_info)
 
-    log.debug('save_docs_to_vector_db: document %s %s', _get_docs_info(docs), collection_name)
+    if widget_context is None:
+        log.debug('save_docs_to_vector_db: document %s %s', _get_docs_info(docs), collection_name)
 
     # Check if entries with the same hash (metadata.hash) already exist
-    if metadata and 'hash' in metadata:
+    if widget_context is None and metadata and 'hash' in metadata:
         if has_duplicate_content(collection_name, metadata['hash'], metadata.get('file_id')):
             log.info('Document with hash %s already exists', metadata['hash'])
             raise ValueError(ERROR_MESSAGES.DUPLICATE_CONTENT)
@@ -1477,6 +1491,21 @@ def save_docs_to_vector_db(
         }
         for doc in docs
     ]
+    if widget_context is None:
+        for item_metadata in metadatas:
+            item_metadata.pop('widget_review_id', None)
+    embedding_texts = [text.replace('\n', ' ') for text in texts]
+
+    if widget_context is not None:
+        future = asyncio.run_coroutine_threadsafe(
+            _check_widget_evidence(widget_context, Operation.INDEX, embedding_texts, metadatas),
+            request.app.state.main_loop,
+        )
+        try:
+            future.result(timeout=RAG_EMBEDDING_TIMEOUT)
+        except TimeoutError:
+            future.cancel()
+            raise HTTPException(503, EVIDENCE_UNAVAILABLE) from None
 
     try:
         if get_vector_db_client().has_collection(collection_name=collection_name):
@@ -1524,15 +1553,17 @@ def save_docs_to_vector_db(
         # This allows the main loop to stay responsive to health checks during long operations
         embedding_timeout = RAG_EMBEDDING_TIMEOUT
 
-        future = asyncio.run_coroutine_threadsafe(
-            embedding_function(
-                list(map(lambda x: x.replace('\n', ' '), texts)),
-                prefix=RAG_EMBEDDING_CONTENT_PREFIX,
-                user=user,
-            ),
-            request.app.state.main_loop,
-        )
-        embeddings = future.result(timeout=embedding_timeout)
+        if widget_context is not None:
+            embedding = _embed_reviewed_widget_chunks(widget_context, collection_name, metadatas[0],
+                                                      embedding_function, embedding_texts, user)
+        else:
+            embedding = embedding_function(embedding_texts, prefix=RAG_EMBEDDING_CONTENT_PREFIX, user=user)
+        future = asyncio.run_coroutine_threadsafe(embedding, request.app.state.main_loop)
+        try:
+            embeddings = future.result(timeout=embedding_timeout)
+        except TimeoutError:
+            future.cancel()
+            raise
         log.info('embeddings generated %s for %s items', len(embeddings), len(texts))
 
         items = [
@@ -1558,6 +1589,50 @@ def save_docs_to_vector_db(
         raise e
 
 
+def _is_document_collection_id(collection):
+    try:
+        return str(uuid.UUID(collection)) == collection
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+async def _embed_reviewed_widget_chunks(context, collection, metadata, embedding_function, texts, user):
+    from time import perf_counter
+
+    from open_webui.utils.widget_evidence import check_index_version
+    from open_webui.utils.widget_security.http import record_effect
+    from open_webui.utils.widget_security.policy import Operation
+
+    await check_index_version(context, collection, metadata.get('widget_review_id'),
+                              metadata.get('file_id'), metadata.get('hash'))
+    record_effect(context, Operation.INDEX, perf_counter())
+    return await embedding_function(texts, prefix=RAG_EMBEDDING_CONTENT_PREFIX, user=user)
+
+
+async def _check_widget_evidence(context, operation, texts, metadatas):
+    from open_webui.retrieval.utils import filter_source_metadata
+    from open_webui.utils.widget_security.classification import EVIDENCE_UNAVAILABLE, EVIDENCE_WITHHELD, evidence_decision
+    from open_webui.utils.widget_security.pipeline import Destination, Reason
+    from open_webui.utils.widget_security.policy import Outcome
+
+    for text, metadata in zip(texts, metadatas, strict=True):
+        relevant = {
+            key: metadata[key] for key in ('name', 'title', 'source_url', 'source_name', 'source_context',
+                                            'source_page', 'source_page_title', 'link_text', 'source')
+            if key in metadata
+        } | filter_source_metadata(metadata)
+        decision = await evidence_decision(
+            context, operation, Destination.KNOWLEDGE, metadata.get('file_id') or context.widget_id,
+            text, json.dumps(relevant, ensure_ascii=False, default=str),
+        )
+        if decision.reason is Reason.CONTENT_CHECK_UNAVAILABLE:
+            raise HTTPException(503, EVIDENCE_UNAVAILABLE)
+        if decision.outcome is Outcome.QUARANTINE:
+            raise HTTPException(422, EVIDENCE_WITHHELD)
+        if decision.outcome is not Outcome.ALLOW:
+            raise HTTPException(403, 'Widget policy denied the operation')
+
+
 class ProcessFileForm(BaseModel):
     file_id: str
     content: str | None = None
@@ -1580,11 +1655,22 @@ async def process_file(
     Note: granular session management is used to prevent connection pool exhaustion.
     The session is committed before external API calls, and updates use a fresh session.
     """
+    from open_webui.utils.widget_security.connections import effect_context
+    from open_webui.utils.widget_security.policy import Operation
+
+    widget_context = effect_context.get()
     config = await Config.get_many(*RETRIEVAL_CONFIG_KEYS.values())
     file = await Files.get_file_by_id(form_data.file_id, db=db)
     if file and file.user_id != user.id and user.role != 'admin':
         if not await has_access_to_file(file.id, 'write', user, db=db):
             file = None
+    if widget_context is None:
+        if file and ((file.meta or {}).get('data') or {}).get('widget_id'):
+            raise HTTPException(403, 'Use the widget knowledge review to rescan this file')
+        if form_data.collection_name:
+            from open_webui.utils.widget_evidence import deny_generic_widget_index
+
+            await deny_generic_widget_index(form_data.collection_name)
 
     if file:
         try:
@@ -1705,7 +1791,13 @@ async def process_file(
                     ]
                 text_content = ' '.join([doc.page_content for doc in docs])
 
-            log.debug('text_content: %s', text_content)
+            if widget_context is not None:
+                text_content = sanitize_text_for_db(text_content)
+                await _check_widget_evidence(widget_context, Operation.STORE, [text_content], [
+                    {'file_id': file.id, 'name': file.filename, **filter_file_metadata(file.meta)},
+                ])
+            else:
+                log.debug('text_content: %s', text_content)
             await Files.update_file_data_by_id(
                 file.id,
                 {'content': text_content},
@@ -1799,11 +1891,13 @@ async def process_file(
 
         except Exception as e:
             log.exception(e)
+            policy_error = isinstance(e, HTTPException) and widget_context is not None
+            detail = str(e.detail) if policy_error else str(e)
             # Fresh session for error status update.
             async with get_async_db() as session:
                 await Files.update_file_data_by_id(
                     file.id,
-                    {'status': 'failed', 'error': str(e)},
+                    {'status': 'failed', 'error': detail},
                     db=session,
                 )
                 # Clear the hash so the file can be re-uploaded after fixing the issue
@@ -1815,13 +1909,15 @@ async def process_file(
                 actor=user,
                 subject_id=file.id,
                 subject_type='file',
-                data={
+                data={'message': detail} if policy_error else {
                     'collection_name': collection_name,
                     'filename': file.filename,
                     'message': f'{file.filename}: {e}',
                 },
             )
 
+            if policy_error:
+                raise
             if 'No pandoc was found' in str(e):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,

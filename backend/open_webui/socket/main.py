@@ -65,6 +65,7 @@ from open_webui.utils.redis import (
     get_sentinels_from_env,
 )
 from redis.exceptions import RedisError
+from open_webui.utils.widget_stream import publish_widget_event
 from socketio.packet import Packet
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
@@ -1399,6 +1400,12 @@ async def _make_channel_emitter(request_info):
 
 
 async def get_event_emitter(request_info, update_db=True):
+    if request_info.get('widget_session_id'):
+        async def widget_emitter(event_data):
+            publish_widget_event(request_info.get('message_id'), event_data)
+
+        return widget_emitter
+
     # Channel mode: route pipeline output to channel message updates
     if (request_info.get('chat_id') or '').startswith('channel:'):
         return await _make_channel_emitter(request_info)

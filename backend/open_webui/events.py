@@ -14,6 +14,7 @@ from open_webui.env import ENABLE_FUNCTIONS, VERSION
 from open_webui.models.config import Config
 from open_webui.retrieval.web.utils import validate_url
 from open_webui.utils.webhook import post_webhook
+from open_webui.branding import BRAND_NAME
 
 log = logging.getLogger(__name__)
 
@@ -1065,10 +1066,7 @@ def build_event(
 
 
 async def dispatch_webhook_event(app: Any, event: Event) -> None:
-    # LICENSE covers this Open WebUI webhook identifier.
-    # Do not alter, remove, obscure, or replace it except as LICENSE permits:
-    # https://docs.openwebui.com/license.
-    name = getattr(getattr(app, 'state', None), 'WEBUI_NAME', 'Open WebUI')
+    name = getattr(getattr(app, 'state', None), 'WEBUI_NAME', BRAND_NAME)
     subject = event.subject or {}
     subject_id = subject.get('id')
     definition = EVENT_DEFINITIONS_BY_NAME.get(event.event)
@@ -1268,6 +1266,11 @@ async def publish_model_provider_request_failed(
     api_key: str | None = None,
     upstream_error: Any = None,
 ) -> None:
+    from open_webui.utils.widget_security.connections import effect_context
+
+    if effect_context.get() is not None or getattr(getattr(request_or_app, 'state', None), 'public_widget_request', False):
+        # Only the widget's fixed failure and minimal audit record may leave this turn.
+        return
     error = upstream_error.get('error') if isinstance(upstream_error, dict) else upstream_error
     error_code = None
     if isinstance(error, dict):

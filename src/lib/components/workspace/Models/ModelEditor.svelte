@@ -188,9 +188,6 @@
 		base_model_id: null,
 		name: '',
 		meta: {
-			// LICENSE covers this Open WebUI fallback logo.
-			// Do not alter, remove, obscure, or replace it except as LICENSE permits:
-			// https://docs.openwebui.com/license.
 			profile_image_url: `${WEBUI_BASE_URL}/static/favicon.png`,
 			background_image_url: null as string | null,
 			voice: undefined as { voice?: string } | undefined,
@@ -995,39 +992,14 @@
 					}}
 				>
 					<div class="w-full px-1">
-						<fieldset disabled={readOnly} class="flex min-w-0 w-full flex-col gap-3">
+						<fieldset disabled={readOnly} class="flex w-full flex-col gap-3">
 							<div class="group/header flex min-w-0 flex-col gap-3">
-								<div
-									class="relative mt-2 w-full transition-[height] duration-200 motion-reduce:transition-none {backgroundPreview ||
-									info.meta.background_image_url
-										? 'h-36 sm:h-48'
-										: 'h-20'}"
-								>
-									{#if backgroundPreview || info.meta.background_image_url}
-										<img
-											src={backgroundPreview ?? info.meta.background_image_url}
-											alt={$i18n.t('Background image preview')}
-											class="[mask-image:linear-gradient(to_bottom,black_15%,rgba(0,0,0,0.65)_40%,transparent_85%)] absolute inset-0 h-full w-full rounded-xl object-cover"
-										/>
-									{:else}
-										<div
-											aria-hidden="true"
-											class="[mask-image:linear-gradient(to_bottom,black_15%,rgba(0,0,0,0.65)_40%,transparent_85%)] absolute inset-0 h-full w-full rounded-xl bg-gray-100 dark:bg-gray-850"
-										></div>
-									{/if}
-								</div>
-
 								<div class="flex w-full min-w-0 items-center gap-3 py-0.5">
-									<div
-										class="relative flex min-w-0 flex-1 items-center gap-3.5 px-3 md:px-5 pb-1 {backgroundPreview ||
-										info.meta.background_image_url
-											? '-mt-14 sm:-mt-16'
-											: '-mt-9'}"
-									>
+									<div class="flex min-w-0 flex-1 items-center gap-3">
 										<!-- LICENSE covers this Open WebUI fallback logo.
 									Do not alter, remove, obscure, or replace it except as LICENSE permits:
 									https://docs.openwebui.com/license. -->
-										<div class="group relative size-12 shrink-0">
+										<div class="group relative size-12 shrink-0 md:size-14">
 											<button
 												class="group relative flex size-full items-center overflow-hidden rounded-xl {info
 													.meta.profile_image_url !== `${WEBUI_BASE_URL}/static/favicon.png`

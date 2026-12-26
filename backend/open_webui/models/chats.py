@@ -1579,8 +1579,12 @@ class ChatTable:
         limit: int = 50,
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
+        from open_webui.utils.widget_security.delivery import restored_title
+
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at).filter_by(
+            widget_session = func.coalesce(Chat.meta['widget_session_id'].as_string(),
+                                           Chat.chat[('meta', 'widget_session_id')].as_string())
+            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, widget_session).filter_by(
                 user_id=user_id, archived=True
             )
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
@@ -1617,7 +1621,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
-                        'title': chat[1],
+                        'title': restored_title(chat[1]) if chat[4] else chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
                     }
@@ -1657,10 +1661,13 @@ class ChatTable:
         limit: int = 50,
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
+        from open_webui.utils.widget_security.delivery import restored_title
+
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
-                user_id=user_id
-            )
+            widget_session = func.coalesce(Chat.meta['widget_session_id'].as_string(),
+                                           Chat.chat[('meta', 'widget_session_id')].as_string())
+            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at,
+                          widget_session).filter_by(user_id=user_id)
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
             if not include_archived:
                 stmt = stmt.filter_by(archived=False)
@@ -1694,7 +1701,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
-                        'title': chat[1],
+                        'title': restored_title(chat[1]) if chat[5] else chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
                         'last_read_at': chat[4],
@@ -1715,10 +1722,13 @@ class ChatTable:
         limit: int | None = None,
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
+        from open_webui.utils.widget_security.delivery import restored_title
+
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
-                user_id=user_id
-            )
+            widget_session = func.coalesce(Chat.meta['widget_session_id'].as_string(),
+                                           Chat.chat[('meta', 'widget_session_id')].as_string())
+            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at,
+                          widget_session).filter_by(user_id=user_id)
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
 
             if not include_folders:
@@ -1744,7 +1754,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
-                        'title': chat[1],
+                        'title': restored_title(chat[1]) if chat[5] else chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
                         'last_read_at': chat[4],
@@ -2107,8 +2117,12 @@ class ChatTable:
     async def get_pinned_chats_by_user_id(
         self, user_id: str, db: AsyncSession | None = None
     ) -> list[ChatTitleIdResponse]:
+        from open_webui.utils.widget_security.delivery import restored_title
+
         async with get_async_db_context(db) as session:
-            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at).filter_by(
+            widget_session = func.coalesce(Chat.meta['widget_session_id'].as_string(),
+                                           Chat.chat[('meta', 'widget_session_id')].as_string())
+            stmt = select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, widget_session).filter_by(
                 user_id=user_id, pinned=True, archived=False
             )
             stmt = stmt.where(Chat.meta['internal'].as_boolean().is_not(True))
@@ -2118,7 +2132,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
-                        'title': chat[1],
+                        'title': restored_title(chat[1]) if chat[5] else chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
                         'last_read_at': chat[4],
@@ -2336,9 +2350,13 @@ class ChatTable:
         sort_dir: str = 'desc',
         db: AsyncSession | None = None,
     ) -> list[ChatTitleIdResponse]:
+        from open_webui.utils.widget_security.delivery import restored_title
+
         async with get_async_db_context(db) as session:
+            widget_session = func.coalesce(Chat.meta['widget_session_id'].as_string(),
+                                           Chat.chat[('meta', 'widget_session_id')].as_string())
             stmt = (
-                select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at)
+                select(Chat.id, Chat.title, Chat.updated_at, Chat.created_at, Chat.last_read_at, widget_session)
                 .filter_by(folder_id=folder_id, user_id=user_id)
                 .filter(or_(Chat.pinned == False, Chat.pinned == None))
                 .filter_by(archived=False)
@@ -2357,7 +2375,7 @@ class ChatTable:
                 ChatTitleIdResponse.model_validate(
                     {
                         'id': chat[0],
-                        'title': chat[1],
+                        'title': restored_title(chat[1]) if chat[5] else chat[1],
                         'updated_at': chat[2],
                         'created_at': chat[3],
                         'last_read_at': chat[4],
